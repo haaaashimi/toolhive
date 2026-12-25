@@ -29,6 +29,9 @@ const (
 
 	// PodmanDesktopWindowsPipePath is the Podman Desktop named pipe path on Windows
 	PodmanDesktopWindowsPipePath = `\\.\pipe\podman-api`
+
+	// KiriWindowsPipePath is the Kiri named pipe path on Windows
+	KiriWindowsPipePath = `\\.\pipe\kiri`
 )
 
 // Windows named pipe connection timeout
@@ -93,6 +96,19 @@ func findPlatformContainerSocket(rt runtime.Type, overrides runtime.SocketConfig
 		return []string{customPipePath}, runtime.TypeDocker, nil
 	}
 
+	if customPipePath := os.Getenv(KiriSocketEnv); customPipePath != "" {
+		//nolint:gosec // G706: pipe path from trusted environment variable
+		slog.Debug("using Kiri pipe from env", "path", customPipePath)
+		ctx, cancel := context.WithTimeout(context.Background(), pipeConnectionTimeout)
+		defer cancel()
+		conn, err := winio.DialPipeContext(ctx, customPipePath)
+		if err != nil {
+			return nil, runtime.TypeKiri, fmt.Errorf("invalid Kiri pipe path: %w", err)
+		}
+		conn.Close()
+		return []string{customPipePath}, runtime.TypeKiri, nil
+	}
+
 	// Next, the config file override for this runtime. It only applies to its
 	// own runtime, so a stale podman_socket does not stop Docker discovery.
 	// Colima is not supported on Windows, so colima_socket is ignored.
@@ -135,6 +151,20 @@ func findPlatformContainerSocket(rt runtime.Type, overrides runtime.SocketConfig
 			return []string{DockerDesktopWindowsPipePath}, runtime.TypeDocker, nil
 		}
 		slog.Debug("failed to connect to Docker pipe", "path", DockerDesktopWindowsPipePath, "error", err)
+	}
+
+	if rt == runtime.TypeKiri {
+		// Try Kiri named pipe with timeout. Kiri serves the Docker Engine API
+		// on a Windows named pipe.
+		ctx, cancel := context.WithTimeout(context.Background(), pipeConnectionTimeout)
+		defer cancel()
+		conn, err := winio.DialPipeContext(ctx, KiriWindowsPipePath)
+		if err == nil {
+			slog.Debug("found Kiri pipe", "path", KiriWindowsPipePath)
+			conn.Close()
+			return []string{KiriWindowsPipePath}, runtime.TypeKiri, nil
+		}
+		slog.Debug("failed to connect to Kiri pipe", "path", KiriWindowsPipePath, "error", err)
 	}
 
 	return nil, "", ErrRuntimeNotFound

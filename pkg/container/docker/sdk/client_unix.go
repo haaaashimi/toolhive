@@ -80,6 +80,15 @@ func findPlatformContainerSocket(rt runtime.Type, overrides runtime.SocketConfig
 		return []string{customSocketPath}, runtime.TypeColima, nil
 	}
 
+	if customSocketPath := os.Getenv(KiriSocketEnv); customSocketPath != "" {
+		//nolint:gosec // G706: socket path from trusted environment variable
+		slog.Debug("using Kiri socket from env", "path", customSocketPath)
+		if _, err := os.Stat(customSocketPath); err != nil { //nolint:gosec // G703: socket path from trusted environment variable
+			return nil, runtime.TypeKiri, fmt.Errorf("invalid Kiri socket path: %w", err)
+		}
+		return []string{customSocketPath}, runtime.TypeKiri, nil
+	}
+
 	// Next, the config file override for this runtime. Like the env vars it is
 	// explicit, so it replaces auto-detection for this runtime rather than
 	// joining the candidate list. Unlike the env vars it only applies to its
@@ -108,6 +117,12 @@ func findPlatformContainerSocket(rt runtime.Type, overrides runtime.SocketConfig
 	if rt == runtime.TypeColima {
 		if paths := findColimaSocket(); len(paths) > 0 {
 			return paths, runtime.TypeColima, nil
+		}
+	}
+
+	if rt == runtime.TypeKiri {
+		if paths := findKiriSocket(); len(paths) > 0 {
+			return paths, runtime.TypeKiri, nil
 		}
 	}
 
@@ -250,6 +265,27 @@ func findColimaSocket() []string {
 		} else {
 			//nolint:gosec // G706: socket path derived from HOME env var
 			slog.Debug("failed to check Colima socket", "path", userSocketPath, "error", err)
+		}
+	}
+
+	return paths
+}
+
+// findKiriSocket attempts to locate Kiri sockets. Returns every candidate path
+// that exists on disk in priority order; an empty slice means no Kiri socket
+// was found. Kiri serves the Docker Engine API on ~/.kiri/run/docker.sock.
+func findKiriSocket() []string {
+	var paths []string
+
+	if home := os.Getenv("HOME"); home != "" {
+		userSocketPath := filepath.Join(home, KiriMacSocketPath)
+		if _, err := os.Stat(userSocketPath); err == nil { // #nosec G703 -- path is built from HOME + constant socket path
+			//nolint:gosec // G706: socket path derived from HOME env var
+			slog.Debug("found Kiri socket", "path", userSocketPath)
+			paths = append(paths, userSocketPath)
+		} else {
+			//nolint:gosec // G706: socket path derived from HOME env var
+			slog.Debug("failed to check Kiri socket", "path", userSocketPath, "error", err)
 		}
 	}
 

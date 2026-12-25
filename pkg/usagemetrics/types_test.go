@@ -45,6 +45,15 @@ func TestProfileNormalize(t *testing.T) {
 			},
 		},
 		{
+			name: "kiri runtime passes through",
+			in: Profile{
+				Runtime: "kiri",
+			},
+			want: Profile{
+				Runtime: "kiri",
+			},
+		},
+		{
 			name: "unknown values become other",
 			in: Profile{
 				Transport:      "inspector",

@@ -75,6 +75,7 @@ func clearSocketEnv(t *testing.T) {
 	t.Setenv(PodmanSocketEnv, "")
 	t.Setenv(DockerSocketEnv, "")
 	t.Setenv(ColimaSocketEnv, "")
+	t.Setenv(KiriSocketEnv, "")
 }
 
 // redirectSystemDockerSocket points the system-socket probe at a path that
@@ -216,6 +217,20 @@ func TestFindPlatformContainerSocket_ColimaEnvReportsColima(t *testing.T) {
 	assert.Equal(t, runtime.TypeColima, rt)
 }
 
+// TestFindPlatformContainerSocket_KiriEnvReportsKiri checks that an explicit
+// Kiri socket is classified like an auto-discovered one.
+func TestFindPlatformContainerSocket_KiriEnvReportsKiri(t *testing.T) {
+	clearSocketEnv(t)
+	socket := filepath.Join(t.TempDir(), "docker.sock")
+	require.NoError(t, os.WriteFile(socket, nil, 0o600))
+	t.Setenv(KiriSocketEnv, socket)
+
+	paths, rt, err := findPlatformContainerSocket(runtime.TypeKiri, runtime.SocketConfig{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{socket}, paths)
+	assert.Equal(t, runtime.TypeKiri, rt)
+}
+
 // makeSocketFile creates a placeholder file to stand in for a socket. The
 // discovery helpers only stat candidate paths; connecting happens later.
 func makeSocketFile(t *testing.T, name string) string {
@@ -258,6 +273,11 @@ func TestFindPlatformContainerSocket_ConfigOverride(t *testing.T) {
 			name:   "colima reports colima",
 			rt:     runtime.TypeColima,
 			config: func(s string) runtime.SocketConfig { return runtime.SocketConfig{ColimaSocket: s} },
+		},
+		{
+			name:   "kiri reports kiri",
+			rt:     runtime.TypeKiri,
+			config: func(s string) runtime.SocketConfig { return runtime.SocketConfig{KiriSocket: s} },
 		},
 		{
 			name:    "nonexistent path is an error for that runtime",
@@ -382,11 +402,13 @@ container_runtime:
   docker_socket: /run/user/1000/docker.sock
   podman_socket: /run/user/1000/podman/podman.sock
   colima_socket: /home/user/.colima/custom/docker.sock
+  kiri_socket: /home/user/.kiri/custom/docker.sock
 `),
 			want: runtime.SocketConfig{
 				DockerSocket: "/run/user/1000/docker.sock",
 				PodmanSocket: "/run/user/1000/podman/podman.sock",
 				ColimaSocket: "/home/user/.colima/custom/docker.sock",
+				KiriSocket:   "/home/user/.kiri/custom/docker.sock",
 			},
 		},
 	}

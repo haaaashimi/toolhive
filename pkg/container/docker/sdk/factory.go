@@ -34,6 +34,8 @@ const (
 	PodmanSocketEnv = "TOOLHIVE_PODMAN_SOCKET"
 	// ColimaSocketEnv is the environment variable for custom Colima socket path
 	ColimaSocketEnv = "TOOLHIVE_COLIMA_SOCKET"
+	// KiriSocketEnv is the environment variable for custom Kiri socket path
+	KiriSocketEnv = "TOOLHIVE_KIRI_SOCKET"
 )
 
 // Common socket paths
@@ -56,9 +58,12 @@ const (
 	OrbStackMacSocketPath = ".orbstack/run/docker.sock"
 	// ColimaDesktopMacSocketPath is the Docker socket path for Colima on macOS
 	ColimaDesktopMacSocketPath = ".colima/default/docker.sock"
+	// KiriMacSocketPath is the Docker socket path for Kiri on macOS/Linux
+	// (relative to $HOME). Kiri serves the Docker Engine API on this socket.
+	KiriMacSocketPath = ".kiri/run/docker.sock"
 )
 
-var supportedSocketPaths = []runtime.Type{runtime.TypePodman, runtime.TypeDocker, runtime.TypeColima}
+var supportedSocketPaths = []runtime.Type{runtime.TypePodman, runtime.TypeDocker, runtime.TypeColima, runtime.TypeKiri}
 
 // NewDockerClient creates a new container client.
 //

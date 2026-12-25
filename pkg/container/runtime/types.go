@@ -210,6 +210,7 @@ type SocketConfig struct {
 	PodmanSocket string `yaml:"podman_socket,omitempty"`
 	DockerSocket string `yaml:"docker_socket,omitempty"`
 	ColimaSocket string `yaml:"colima_socket,omitempty"`
+	KiriSocket   string `yaml:"kiri_socket,omitempty"`
 }
 
 // SocketFor returns the configured socket path for the given runtime type, or
@@ -224,6 +225,8 @@ func (c SocketConfig) SocketFor(rt Type) string {
 		return c.DockerSocket
 	case TypeColima:
 		return c.ColimaSocket
+	case TypeKiri:
+		return c.KiriSocket
 	case TypeKubernetes, TypeApple:
 		return ""
 	}
@@ -244,6 +247,8 @@ const (
 	TypeColima Type = "colima"
 	// TypeApple represents Apple's macOS native container runtime
 	TypeApple Type = "apple"
+	// TypeKiri represents the Kiri runtime
+	TypeKiri Type = "kiri"
 )
 
 // HostGatewayResolver is an optional capability interface implemented by runtimes
