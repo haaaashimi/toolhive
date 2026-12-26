@@ -304,7 +304,7 @@ type Typer interface {
 // Kubernetes), or "" when unknown.
 func (t Type) FamilyName() string {
 	switch t {
-	case TypeDocker, TypePodman, TypeColima:
+	case TypeDocker, TypePodman, TypeColima, TypeKiri:
 		return string(TypeDocker)
 	case TypeApple:
 		return string(TypeApple)
