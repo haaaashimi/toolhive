@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2025 Stacklok, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package recovery provides panic recovery middleware for HTTP handlers.
+// Package recovery adapts toolhive-core's panic recovery middleware to
+// ToolHive's middleware factory, wiring in ToolHive's observability:
+// OTel span error recording and Sentry issue reporting.
 package recovery
 
 import (
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	corerecovery "github.com/stacklok/toolhive-core/recovery"
 	sentrypkg "github.com/stacklok/toolhive/pkg/sentry"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 )
@@ -21,37 +23,49 @@ import (
 // MiddlewareType is the type constant for recovery middleware
 const MiddlewareType = "recovery"
 
+// panicHandler wires core's recovery hooks to ToolHive's logging, OTel spans
+// and Sentry reporting.
+type panicHandler struct{}
+
+// RecordError records a sanitized error on the request's span. The generic
+// message is deliberate: panic values may embed credentials or internal
+// state that must not reach external telemetry backends. Full details are
+// in the log and in Sentry.
+func (panicHandler) RecordError(r *http.Request, err error) {
+	span := trace.SpanFromContext(r.Context())
+	span.RecordError(err)
+	span.SetStatus(codes.Error, "panic recovered")
+}
+
+// ReportPanic logs the panic at ERROR and reports the raw panic value to
+// Sentry. Core calls it from inside its deferred recover, so the stack still
+// includes the panicking frames. slog.ErrorContext resolves the default logger
+// on each call, so a default installed after the middleware was built still
+// receives the line. The Sentry span processor only creates transactions;
+// reporting explicitly makes panics also appear as Issues in the Sentry Issues
+// tab.
+func (panicHandler) ReportPanic(r *http.Request, v any) {
+	slog.ErrorContext(r.Context(), "panic recovered",
+		"panic", fmt.Sprint(v),
+		"method", r.Method,
+		"path", r.URL.Path,
+		"stack", string(debug.Stack()),
+	)
+	sentrypkg.RecoverPanic(r, v)
+}
+
 // Middleware is an HTTP middleware that recovers from panics.
-// When a panic occurs, it logs the error and returns
-// a 500 Internal Server Error response to the client.
+// When a panic occurs, it logs one ERROR line with the panic value, request
+// method, path and stack trace, records the panic on the request's span,
+// reports it to Sentry when Sentry is configured, and returns a 500 Internal
+// Server Error response to the client.
+//
+// The line goes to the slog default logger in effect when the panic is
+// recovered, not when Middleware was called, so a default installed after the
+// middleware was built still receives it. A panic of http.ErrAbortHandler is
+// re-panicked and not logged.
 func Middleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer func() {
-			if rec := recover(); rec != nil {
-				// Re-panic http.ErrAbortHandler so Go's HTTP server can
-				// handle it as designed (silently close the connection).
-				// ReverseProxy panics with this sentinel when a streaming
-				// response breaks mid-copy; catching it would log noisy
-				// stack traces and corrupt the already-in-flight response.
-				if isErrAbortHandler(rec) {
-					panic(http.ErrAbortHandler)
-				}
-				stack := debug.Stack()
-				slog.Error(fmt.Sprintf("Panic recovered: %v\nStack trace:\n%s", rec, stack))
-				span := trace.SpanFromContext(r.Context())
-				// Use a generic message on the span to avoid sending potentially
-				// sensitive panic values (which may embed credentials or internal
-				// state) to external telemetry backends. Full details are in the log.
-				span.RecordError(errors.New("panic recovered"))
-				span.SetStatus(codes.Error, "panic recovered")
-				// Sentry span processor only creates transactions; call RecoverPanic
-				// explicitly so panics also appear as Issues in the Sentry Issues tab.
-				sentrypkg.RecoverPanic(r, rec)
-				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-			}
-		}()
-		next.ServeHTTP(w, r)
-	})
+	return corerecovery.Middleware(next, corerecovery.WithPanicHandler(panicHandler{}))
 }
 
 // FactoryMiddleware wraps recovery middleware functionality for the factory pattern.
@@ -74,26 +88,4 @@ func CreateMiddleware(_ *types.MiddlewareConfig, runner types.MiddlewareRunner) 
 	recoveryMw := &FactoryMiddleware{}
 	runner.AddMiddleware(MiddlewareType, recoveryMw)
 	return nil
-}
-
-// isErrAbortHandler reports whether rec is the net/http abort-handler sentinel
-// or an error wrapping it (see errors.Is). httputil.ReverseProxy uses this
-// panic to stop copying a streaming response when the backend or client drops
-// the connection.
-//
-// We must not treat it as a normal panic: logging it as ERROR and calling
-// http.Error would run after headers may already be sent (SSE), which produces
-// "superfluous response.WriteHeader" and corrupts the response.
-func isErrAbortHandler(rec any) bool {
-	if rec == nil {
-		return false
-	}
-	if rec == http.ErrAbortHandler {
-		return true
-	}
-	err, ok := rec.(error)
-	if !ok {
-		return false
-	}
-	return errors.Is(err, http.ErrAbortHandler)
 }

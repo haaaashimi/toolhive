@@ -3,10 +3,22 @@
   "extends": [
     "config:recommended",
     "helpers:pinGitHubActionDigests",
-    ":semanticCommitsDisabled"
+    ":semanticCommitsDisabled",
+    "github>stacklok/.github//renovate/automerge"
   ],
   "labels": ["dependencies"],
   "schedule": ["every weekend"],
+  "ignorePaths": [
+    "**/node_modules/**",
+    "**/bower_components/**",
+    "**/vendor/**",
+    "**/examples/**",
+    "**/__tests__/**",
+    "test/**/!(images.go)",
+    "*/**/test/**",
+    "**/tests/**",
+    "**/__fixtures__/**"
+  ],
   "vulnerabilityAlerts": {
     "enabled": true,
     "schedule": ["at any time"]
@@ -25,6 +37,45 @@
       "schedule": ["at any time"]
     },
     {
+      "description": "Group routine Go module updates",
+      "groupName": "go modules",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["!github.com/swaggo/swag/v2"],
+      "matchUpdateTypes": ["minor", "patch"]
+    },
+    {
+      "description": "Keep swag out of the routine Go group: the swagger-install task derives the generator version from go.mod, so a swag bump changes the generated docs/server and SDK contract and fails docs-verify until they are regenerated; each bump gets its own PR so it cannot block other Go module updates",
+      "groupName": "swag",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["github.com/swaggo/swag/v2"]
+    },
+    {
+      "description": "Group routine GitHub Actions updates",
+      "groupName": "github actions",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch", "pin", "pinDigest", "digest"]
+    },
+    {
+      "description": "GitHub Actions stay with a person: several of them run in release jobs with the OIDC signing token or the release app key (cosign-installer, goreleaser-action, docker/build-push-action, create-github-app-token), and the release age alone does not catch a compromised tag",
+      "matchManagers": ["github-actions"],
+      "automerge": false
+    },
+    {
+      "description": "Keep toolhive-actions out of the routine group: skills-publish runs with the release job's OIDC signing token, so each bump gets its own PR and a person merges it",
+      "groupName": "toolhive-actions",
+      "minimumReleaseAge": "3 days",
+      "automerge": false,
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["/^stackloklabs\\/toolhive-actions$/i"]
+    },
+    {
+      "description": "Group routine Docker image updates",
+      "groupName": "docker images",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["!kindest/node"],
+      "matchUpdateTypes": ["minor", "patch", "pin", "pinDigest", "digest"]
+    },
+    {
       "groupName": "toolhive images",
       "matchDatasources": ["docker"],
       "matchPackageNames": [
@@ -35,7 +86,13 @@
       "matchFileNames": ["deploy/charts/operator/**"]
     },
     {
-      "description": "Only allow patch updates for kindest/node",
+      "description": "Look up kindest/node patches separately from minors. By default Renovate offers only the highest non-major version, so once a newer minor exists the rule below disables that update and the patches are never proposed",
+      "matchManagers": ["custom.regex"],
+      "matchPackageNames": ["kindest/node"],
+      "separateMinorPatch": true
+    },
+    {
+      "description": "Only allow patch updates for kindest/node. Rotating in a new minor is manual: add the new version and drop the oldest in the workflow matrices",
       "matchManagers": ["custom.regex"],
       "matchPackageNames": ["kindest/node"],
       "matchUpdateTypes": ["minor", "major"],
@@ -48,154 +105,16 @@
       "matchUpdateTypes": ["patch"]
     },
     {
-      "groupName": "dockerfile template base images",
+      "description": "Our own modules skip the release age of the automerge preset, so fixes reach this repo right away",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["github.com/stacklok/**"],
+      "minimumReleaseAge": null
+    },
+    {
+      "description": "Container images stay out of automerge. Some registries give Renovate no release date, and the release age of the automerge preset would hold those updates back forever",
       "matchDatasources": ["docker"],
-      "matchManagers": ["custom.regex"],
-      "matchPackageNames": ["!kindest/node"]
-    },
-    {
-      "description": "Group core workflow actions",
-      "groupName": "core workflow actions",
-      "matchManagers": ["github-actions"],
-      "matchPackageNames": [
-        "actions/checkout",
-        "actions/upload-artifact",
-        "actions/download-artifact",
-        "actions/github-script",
-        "actions/cache"
-      ]
-    },
-    {
-      "description": "Group setup and language actions",
-      "groupName": "setup and language actions",
-      "matchManagers": ["github-actions"],
-      "matchPackageNames": [
-        "actions/setup-go",
-        "arduino/setup-task",
-        "azure/setup-helm",
-        "ko-build/setup-ko"
-      ]
-    },
-    {
-      "description": "Group container build and publish actions",
-      "groupName": "container build actions",
-      "matchManagers": ["github-actions"],
-      "matchPackageNames": [
-        "docker/build-push-action",
-        "docker/login-action",
-        "docker/setup-buildx-action",
-        "docker/metadata-action"
-      ]
-    },
-    {
-      "description": "Group security scanning and signing actions",
-      "groupName": "security scanning and signing actions",
-      "matchManagers": ["github-actions"],
-      "matchPackageNames": [
-        "sigstore/cosign-installer",
-        "aquasecurity/trivy-action",
-        "anchore/sbom-action/download-syft",
-        "golang/govulncheck-action",
-        "github/codeql-action/upload-sarif",
-        "slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml",
-        "slsa-framework/slsa-verifier/actions/installer"
-      ]
-    },
-    {
-      "description": "Group release and publishing actions",
-      "groupName": "release and publishing actions",
-      "matchManagers": ["github-actions"],
-      "matchPackageNames": [
-        "goreleaser/goreleaser-action",
-        "codecov/codecov-action",
-        "coverallsapp/github-action",
-        "helm/chart-testing-action",
-        "helm/kind-action"
-      ]
-    },
-    {
-      "description": "Group Kubernetes and controller-runtime dependencies",
-      "groupName": "kubernetes dependencies",
-      "matchDatasources": ["go"],
-      "matchPackageNames": [
-        "/^k8s\\.io//",
-        "/^sigs\\.k8s\\.io//"
-      ]
-    },
-    {
-      "description": "Group OpenTelemetry and observability dependencies",
-      "groupName": "opentelemetry and observability",
-      "matchDatasources": ["go"],
-      "matchPackageNames": [
-        "/^go\\.opentelemetry\\.io//",
-        "/^github\\.com/prometheus//"
-      ]
-    },
-    {
-      "description": "Group authentication and security libraries",
-      "groupName": "auth and security libraries",
-      "matchDatasources": ["go"],
-      "matchPackageNames": [
-        "github.com/coreos/go-oidc/v3",
-        "github.com/go-jose/go-jose/v4",
-        "github.com/golang-jwt/jwt/v5",
-        "github.com/cedar-policy/cedar-go",
-        "golang.org/x/oauth2"
-      ]
-    },
-    {
-      "description": "Group signing and attestation libraries",
-      "groupName": "signing and attestation libraries",
-      "matchDatasources": ["go"],
-      "matchPackageNames": [
-        "/^github\\.com/sigstore//",
-        "/^github\\.com/in-toto//"
-      ]
-    },
-    {
-      "description": "Group Docker and container libraries",
-      "groupName": "container and docker libraries",
-      "matchDatasources": ["go"],
-      "matchPackageNames": [
-        "/^github\\.com/docker//",
-        "/^github\\.com/google/go-containerregistry/",
-        "/^github\\.com/containerd//",
-        "/^github\\.com/opencontainers//"
-      ]
-    },
-    {
-      "description": "Group CLI and UI libraries",
-      "groupName": "cli and ui libraries",
-      "matchDatasources": ["go"],
-      "matchPackageNames": [
-        "/^github\\.com/charmbracelet//",
-        "/^github\\.com/spf13//"
-      ]
-    },
-    {
-      "description": "Group testing libraries",
-      "groupName": "testing libraries",
-      "matchDatasources": ["go"],
-      "matchPackageNames": [
-        "/^github\\.com/onsi//",
-        "/^github\\.com/stretchr/testify/"
-      ]
-    },
-    {
-      "description": "Group MCP and protocol libraries",
-      "groupName": "mcp and protocol libraries",
-      "matchDatasources": ["go"],
-      "matchPackageNames": [
-        "github.com/mark3labs/mcp-go",
-        "github.com/modelcontextprotocol/registry"
-      ]
-    },
-    {
-      "description": "Only allow minor and patch updates for Helm CLI (avoid v4.x)",
-      "matchManagers": ["custom.regex"],
-      "matchPackageNames": ["helm/helm"],
-      "matchUpdateTypes": ["major"],
-      "enabled": false
+      "minimumReleaseAge": null,
+      "automerge": false
     }
   ],
   "customManagers": [
@@ -228,6 +147,33 @@
     },
     {
       "customType": "regex",
+      "description": "Synchronize the pinned Envoy image",
+      "managerFilePatterns": [
+        "pkg/container/internal/netproxy/proxy.go",
+        "pkg/container/docker/envoy_test.go",
+        ".github/workflows/e2e-tests.yml"
+      ],
+      "matchStrings": [
+        "(?<depName>envoyproxy/envoy):(?<currentValue>distroless-v\\d+\\.\\d+\\.\\d+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Synchronize the pinned Python network fixture image",
+      "managerFilePatterns": [
+        "test/e2e/images/images.go",
+        ".github/workflows/e2e-tests.yml"
+      ],
+      "matchStrings": [
+        "pythonImageTag\\s*=\\s*\"(?<currentValue>[^\"]+)\"[\\s\\S]*?networkFixtureImageDigest\\s*=\\s*\"(?<currentDigest>sha256:[a-f0-9]{64})\"",
+        "python:(?<currentValue>\\d+\\.\\d+-slim)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "depNameTemplate": "python",
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
       "description": "Update kindest/node versions in GitHub workflows",
       "managerFilePatterns": [".github/workflows/*.yml", ".github/workflows/*.yaml"],
       "matchStrings": [
@@ -251,15 +197,6 @@
       "matchStrings": ["release:\\s+v(?<currentValue>\\d+\\.\\d+\\.\\d+)\\s+#\\s+chainsaw"],
       "depNameTemplate": "kyverno/chainsaw",
       "datasourceTemplate": "github-releases"
-    },
-    {
-      "customType": "regex",
-      "description": "Update Helm CLI version in GitHub workflows",
-      "managerFilePatterns": [".github/workflows/*.yml"],
-      "matchStrings": ["version:\\s+v(?<currentValue>\\d+\\.\\d+\\.\\d+)\\s+#\\s+helm"],
-      "depNameTemplate": "helm/helm",
-      "datasourceTemplate": "github-releases",
-      "extractVersionTemplate": "^v(?<version>.*)$"
     }
   ],
   "postUpdateOptions": ["gomodTidy"]

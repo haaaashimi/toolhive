@@ -5,8 +5,11 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -24,10 +27,12 @@ import (
 	"github.com/stacklok/toolhive/pkg/container/templates"
 	"github.com/stacklok/toolhive/pkg/environment"
 	"github.com/stacklok/toolhive/pkg/ignore"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/process"
 	"github.com/stacklok/toolhive/pkg/runner"
 	"github.com/stacklok/toolhive/pkg/runner/retriever"
+	"github.com/stacklok/toolhive/pkg/secrets"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/transport"
 	"github.com/stacklok/toolhive/pkg/transport/types"
@@ -91,22 +96,46 @@ type RunFlags struct {
 	OtelHeaders                     []string
 	OtelInsecure                    bool
 	OtelEnablePrometheusMetricsPath bool
-	OtelEnvironmentVariables        []string // renamed binding to otel-env-vars
-	OtelCustomAttributes            string   // Custom attributes in key=value format
-	OtelUseLegacyAttributes         bool     // Emit legacy attribute names alongside new ones
+	// OtelMetricsOnTransportPort is bound by cobra as a plain bool. Use
+	// resolveMetricsOnTransportPort to read it: an unset flag must stay unset rather
+	// than resolving to false, so the eventual default change reaches workloads that
+	// never expressed a preference.
+	OtelMetricsOnTransportPort bool
+	// metricsOnTransportPort is the tri-state resolved from the flag above. Not a
+	// cobra binding: it is set by resolveMetricsOnTransportPort, which needs the
+	// command to tell "unset" from "explicitly false".
+	metricsOnTransportPort   *bool
+	OtelEnvironmentVariables []string // renamed binding to otel-env-vars
+	OtelCustomAttributes     string   // Custom attributes in key=value format
+	OtelUseLegacyAttributes  bool     // Emit legacy attribute names alongside new ones
+	// OtelSampleUnsampledParents samples requests under an unsampled remote parent at the sampling rate
+	OtelSampleUnsampledParents bool
 
 	// Network isolation
 	IsolateNetwork     bool
 	AllowDockerGateway bool
 
+	// Container hardening
+	ReadOnlyRootfs bool
+
 	// Proxy headers
 	TrustProxyHeaders bool
+
+	// StrictProtocolValidation enables strict MCP-Protocol-Version validation
+	// on the streamable HTTP proxy.
+	StrictProtocolValidation bool
 
 	// Endpoint prefix for SSE endpoint URLs
 	EndpointPrefix string
 
 	// SessionTTL is the session inactivity timeout. Zero uses the transport default.
 	SessionTTL time.Duration
+
+	// MaxRequestBodySize is the maximum inbound request body size in bytes. Zero uses the default.
+	MaxRequestBodySize int64
+
+	// ProxyReadTimeout bounds reading a full request on the proxy. Zero uses the default.
+	ProxyReadTimeout time.Duration
 
 	// Network mode
 	Network string
@@ -121,6 +150,10 @@ type RunFlags struct {
 	ToolsFilter []string
 	// Tools override file
 	ToolsOverride string
+
+	// Instructions file and how its text combines with the server's instructions
+	InstructionsFile string
+	InstructionsMode string
 
 	// Configuration import
 	FromConfig string
@@ -150,6 +183,7 @@ type RunFlags struct {
 	// Runtime configuration
 	RuntimeImage       string
 	RuntimeAddPackages []string
+	BuildWith          []string
 
 	// WebhookConfigs is a list of paths to webhook configuration files.
 	// Each file may define validating and/or mutating webhooks.
@@ -158,7 +192,9 @@ type RunFlags struct {
 
 // AddRunFlags adds all the run flags to a command
 func AddRunFlags(cmd *cobra.Command, config *RunFlags) {
-	cmd.Flags().StringVar(&config.Transport, "transport", "", "Transport mode (sse, streamable-http or stdio)")
+	cmd.Flags().StringVar(&config.Transport, "transport", "",
+		"Transport mode (sse, streamable-http or stdio); defaults to the registry's transport, "+
+			"else stdio for uvx:// packages (unless --target-port or --stateless is set), else streamable-http")
 	cmd.Flags().StringVar(&config.ProxyMode,
 		"proxy-mode",
 		"streamable-http",
@@ -218,6 +254,10 @@ func AddRunFlags(cmd *cobra.Command, config *RunFlags) {
 		"Override the default base image for protocol schemes (e.g., golang:1.24-alpine, node:20-alpine, python:3.11-slim)")
 	cmd.Flags().StringArrayVar(&config.RuntimeAddPackages, "runtime-add-package", []string{},
 		"Add additional packages to install in the builder and runtime stages (can be repeated)")
+	cmd.Flags().StringArrayVar(&config.BuildWith, "build-with", []string{},
+		"Build-time dependency constraint for protocol scheme builds, interpreted per package ecosystem "+
+			"(uvx://: PEP 508 specifier passed to 'uv tool install --with', e.g. --build-with 'mcp<2'); "+
+			"errors on ecosystems without constraint support (can be specified multiple times)")
 	cmd.Flags().StringVar(&config.VerifyImage, "image-verification", retriever.VerifyImageWarn,
 		fmt.Sprintf("Set image verification mode (%s, %s, %s)",
 			retriever.VerifyImageWarn, retriever.VerifyImageEnabled, retriever.VerifyImageDisabled))
@@ -242,7 +282,8 @@ func AddRunFlags(cmd *cobra.Command, config *RunFlags) {
 
 	// OAuth discovery configuration
 	cmd.Flags().StringVar(&config.ResourceURL, "resource-url", "",
-		"Explicit resource URL for OAuth discovery endpoint (RFC 9728)")
+		"Explicit resource URL for OAuth discovery endpoint (RFC 9728); also enables sending the remote server URL as the "+
+			"OAuth resource indicator (RFC 8707)")
 
 	// OpenTelemetry flags updated per origin/main
 	cmd.Flags().StringVar(&config.OtelEndpoint, "otel-endpoint", "",
@@ -258,31 +299,63 @@ func AddRunFlags(cmd *cobra.Command, config *RunFlags) {
 		"OpenTelemetry OTLP headers in key=value format (e.g., x-honeycomb-team=your-api-key)")
 	cmd.Flags().BoolVar(&config.OtelInsecure, "otel-insecure", false,
 		"Connect to the OpenTelemetry endpoint using HTTP instead of HTTPS (default false)")
+	cmd.Flags().BoolVar(&config.OtelMetricsOnTransportPort, "otel-metrics-on-transport-port",
+		telemetry.DefaultMetricsOnTransportPort,
+		"Also serve Prometheus /metrics on the transport port, alongside the diagnostics port. "+
+			"Deprecated: this is a migration aid and the default will become false; "+
+			"see https://github.com/stacklok/toolhive/issues/6384 for the timeline. "+
+			"Move scrapers to the diagnostics port and set this to false to verify.")
 	cmd.Flags().BoolVar(&config.OtelEnablePrometheusMetricsPath, "otel-enable-prometheus-metrics-path", false,
-		"Enable Prometheus-style /metrics endpoint on the main transport port (default false)")
+		"Enable Prometheus-style /metrics endpoint on a dedicated diagnostics port (default false)")
 	cmd.Flags().StringArrayVar(&config.OtelEnvironmentVariables, "otel-env-vars", nil,
 		"Environment variable names to include in OpenTelemetry spans (comma-separated: ENV1,ENV2)")
 	cmd.Flags().StringVar(&config.OtelCustomAttributes, "otel-custom-attributes", "",
 		"Custom resource attributes for OpenTelemetry in key=value format (e.g., server_type=prod,region=us-east-1,team=platform)")
 	cmd.Flags().BoolVar(&config.OtelUseLegacyAttributes, "otel-use-legacy-attributes", true,
 		"Emit legacy attribute names alongside new OTEL semantic convention names (default true)")
+	cmd.Flags().BoolVar(&config.OtelSampleUnsampledParents, "otel-sample-unsampled-parents", false,
+		"Sample requests whose incoming trace context is marked as not sampled at --otel-sampling-rate "+
+			"instead of recording no span for them")
 
 	cmd.Flags().BoolVar(&config.IsolateNetwork, "isolate-network", true,
 		"Isolate the container network from the host. Use --isolate-network=false to opt out. "+
-			"Not enforced with --network host or --network none (isolation requires bridge networking).")
+			"Not enforced with --network host or --network none (isolation requires bridge networking). "+
+			"On Apple container (macOS 26+), internal vmnet networks use hostOnly mode: direct internet egress "+
+			"and host loopback (127.0.0.1) listeners are blocked, but host services listening on any "+
+			"non-loopback address (0.0.0.0, a LAN or VPN IP) remain directly reachable without going through the proxy.")
+	cmd.Flags().BoolVar(&config.ReadOnlyRootfs, "read-only-rootfs", false,
+		"Mount the MCP server container's root filesystem as read-only (Docker/Podman/Apple container). "+
+			"/tmp, /var/tmp and /run get a 64 MiB noexec tmpfs unless a volume already targets them "+
+			"(on Apple container 1.0-1.2, default tmpfs options apply); "+
+			"servers that write anywhere else outside their mounted volumes will fail.")
 	cmd.Flags().BoolVar(&config.AllowDockerGateway, "allow-docker-gateway", false,
-		"Allow outbound connections to Docker gateway addresses (host.docker.internal, gateway.docker.internal, 172.17.0.1). "+
-			"Only applies when --isolate-network is set. These are blocked by default even when insecure_allow_all is enabled. "+
+		"Allow outbound connections to Docker/Podman host addresses (all daemon bridge gateways, runtime host-alias IPs, "+
+			"host.docker.internal, gateway.docker.internal, and host.containers.internal), and stop refusing the host's own "+
+			"interface addresses, which the permission profile then decides about. "+
+			"Only applies when --isolate-network is set. "+
+			"Addresses are snapshotted at deployment; redeploy after runtime network changes. "+
+			"These are blocked by default even when insecure_allow_all is enabled. "+
 			"Gateway access is port-independent: it ignores the permission profile's allowed ports, so once enabled the "+
-			"gateway is reachable on any port.")
+			"gateway is reachable on any port. Also lets a profile that allows any host (insecure_allow_all, or allow_port "+
+			"without allow_host), and hosts matched by a wildcard allow_host entry, reach other containers on the "+
+			"runtime's bridge networks. Loopback, link-local and cloud metadata addresses stay refused for those. "+
+			"On the default Squid egress proxy a host whose DNS answers change quickly can get past these refusals; "+
+			"set TOOLHIVE_NETWORK_PROXY=envoy where that matters.")
 	cmd.Flags().BoolVar(&config.TrustProxyHeaders, "trust-proxy-headers", false,
 		"Trust X-Forwarded-* headers from reverse proxies (X-Forwarded-Proto, X-Forwarded-Host, X-Forwarded-Port, X-Forwarded-Prefix) "+
 			"(default false)")
+	cmd.Flags().BoolVar(&config.StrictProtocolValidation, "strict-protocol-validation", false,
+		"Reject client requests whose MCP-Protocol-Version header is an unknown/unsupported MCP revision with HTTP 400 "+
+			"(streamable-HTTP proxy only; an absent header is accepted). Off by default: any version is accepted.")
 	cmd.Flags().BoolVar(&config.Stateless, "stateless", false,
 		"Declare the server as stateless (POST-only, no SSE). "+
 			"Use for MCP servers implementing streamable-HTTP stateless mode.")
 	cmd.Flags().DurationVar(&config.SessionTTL, "session-ttl", 0,
 		"Session inactivity timeout (e.g., 30m, 2h); zero uses the default (2h)")
+	cmd.Flags().Int64Var(&config.MaxRequestBodySize, "max-request-body-size", 0,
+		"Maximum inbound request body size in bytes; zero uses the default (8 MiB)")
+	cmd.Flags().DurationVar(&config.ProxyReadTimeout, "proxy-read-timeout", 0,
+		"Maximum time to read a full request on the proxy (e.g., 30s, 1m); zero uses the default (30s)")
 	cmd.Flags().StringVar(&config.EndpointPrefix, "endpoint-prefix", "",
 		"Path prefix to prepend to SSE endpoint URLs (e.g., /playwright)")
 	cmd.Flags().StringVar(&config.Network, "network", "",
@@ -303,6 +376,11 @@ func AddRunFlags(cmd *cobra.Command, config *RunFlags) {
 		"",
 		"Path to a JSON file containing overrides for MCP server tools names and descriptions",
 	)
+	cmd.Flags().StringVar(&config.InstructionsFile, "instructions-file", "",
+		"Path to a text file whose content is added to the instructions the MCP server returns to clients")
+	cmd.Flags().StringVar(&config.InstructionsMode, "instructions-mode", "",
+		"How the --instructions-file text combines with the server's instructions: "+
+			"replace, append, or prepend (default append)")
 	cmd.Flags().StringVar(&config.FromConfig, "from-config", "", "Load configuration from exported file")
 
 	// Environment file processing flags
@@ -356,6 +434,7 @@ func BuildRunnerConfig(
 
 	// Setup telemetry configuration
 	telemetryConfig := setupTelemetryConfiguration(cmd, runFlags, appConfig)
+	runFlags.metricsOnTransportPort = resolveMetricsOnTransportPort(cmd, runFlags)
 
 	// Setup runtime and validation
 	rt, envVarValidator, err := setupRuntimeAndValidation(ctx, configProvider)
@@ -369,8 +448,8 @@ func BuildRunnerConfig(
 
 	if runFlags.RemoteURL != "" {
 		slog.Debug(fmt.Sprintf("Attempting to run remote MCP server: %s", runFlags.RemoteURL))
-		return buildRunnerConfig(ctx, runFlags, cmdArgs, debugMode, validatedHost, rt, runFlags.RemoteURL, nil,
-			nil, envVarValidator, oidcConfig, telemetryConfig, appConfig,
+		return buildRunnerConfig(ctx, runFlags, cmdArgs, debugMode, validatedHost, rt, runFlags.RemoteURL, serverOrImage,
+			nil, nil, envVarValidator, oidcConfig, telemetryConfig, appConfig,
 			runner.WithNetworkIsolationExplicit(isolateExplicit))
 	}
 
@@ -396,8 +475,8 @@ func BuildRunnerConfig(
 	regServerName := runner.ResolveRegistryServerName(serverMetadata)
 
 	// Build the runner config
-	runConfig, err := buildRunnerConfig(ctx, runFlags, cmdArgs, debugMode, validatedHost, rt, imageURL, serverMetadata,
-		envVars, envVarValidator, oidcConfig, telemetryConfig, appConfig,
+	runConfig, err := buildRunnerConfig(ctx, runFlags, cmdArgs, debugMode, validatedHost, rt, imageURL, serverOrImage,
+		serverMetadata, envVars, envVarValidator, oidcConfig, telemetryConfig, appConfig,
 		runner.WithRegistrySourceURLs(regAPIURL, regURL),
 		runner.WithRegistryServerName(regServerName),
 		runner.WithNetworkIsolationExplicit(isolateExplicit))
@@ -433,7 +512,20 @@ func setupOIDCConfiguration(cmd *cobra.Command, runFlags *RunFlags) (*auth.Token
 	}
 
 	return createOIDCConfig(oidcIssuer, oidcAudience, oidcJwksURL, oidcIntrospectionURL,
-		oidcClientID, oidcClientSecret, runFlags.ResourceURL, runFlags.JWKSAllowPrivateIP, oidcScopes), nil
+		oidcClientID, oidcClientSecret, runFlags.ResourceURL, runFlags.ThvCABundle, runFlags.JWKSAuthTokenFile,
+		runFlags.JWKSAllowPrivateIP, runFlags.InsecureAllowHTTP, oidcScopes), nil
+}
+
+// resolveMetricsOnTransportPort turns the bound bool into a tri-state. Only an
+// explicitly-passed flag becomes a value; otherwise nil, so the workload follows
+// whatever telemetry.DefaultMetricsOnTransportPort is at startup — including after
+// that default changes.
+func resolveMetricsOnTransportPort(cmd *cobra.Command, runFlags *RunFlags) *bool {
+	if !cmd.Flags().Changed("otel-metrics-on-transport-port") {
+		return nil
+	}
+	v := runFlags.OtelMetricsOnTransportPort
+	return &v
 }
 
 // setupTelemetryConfiguration sets up telemetry configuration with config fallbacks
@@ -444,11 +536,17 @@ func setupTelemetryConfiguration(cmd *cobra.Command, runFlags *RunFlags, appConf
 		runFlags.OtelEnablePrometheusMetricsPath, runFlags.OtelUseLegacyAttributes,
 		runFlags.OtelTracingEnabled, runFlags.OtelMetricsEnabled)
 
-	return createTelemetryConfig(finalTelemetry.OtelEndpoint, finalTelemetry.OtelEnablePrometheusMetricsPath,
+	telemetryConfig := createTelemetryConfig(finalTelemetry.OtelEndpoint, finalTelemetry.OtelEnablePrometheusMetricsPath,
 		runFlags.OtelServiceName, finalTelemetry.OtelTracingEnabled, finalTelemetry.OtelMetricsEnabled,
 		finalTelemetry.OtelSamplingRate, runFlags.OtelHeaders, finalTelemetry.OtelInsecure,
 		finalTelemetry.OtelEnvironmentVariables, runFlags.OtelCustomAttributes,
 		finalTelemetry.OtelUseLegacyAttributes)
+	if telemetryConfig != nil {
+		// WithMiddlewareFromFlags serializes this config into the telemetry
+		// middleware parameters, which the proxy builds its provider from.
+		telemetryConfig.SampleUnsampledParents = runFlags.OtelSampleUnsampledParents
+	}
+	return telemetryConfig
 }
 
 // setupRuntimeAndValidation creates container runtime and selects environment variable validator.
@@ -488,10 +586,11 @@ func handleImageResolution(
 	// Validation here is intentionally duplicated with configureRuntimeOptions
 	// so that invalid input is caught early before registry lookups.
 	var runtimeOverride *templates.RuntimeConfig
-	if runFlags.RuntimeImage != "" || len(runFlags.RuntimeAddPackages) > 0 {
+	if runFlags.RuntimeImage != "" || len(runFlags.RuntimeAddPackages) > 0 || len(runFlags.BuildWith) > 0 {
 		runtimeOverride = &templates.RuntimeConfig{
 			BuilderImage:       runFlags.RuntimeImage,
 			AdditionalPackages: runFlags.RuntimeAddPackages,
+			BuildWith:          runFlags.BuildWith,
 		}
 		if err := runtimeOverride.Validate(); err != nil {
 			return "", nil, fmt.Errorf("invalid runtime configuration: %w", err)
@@ -536,7 +635,14 @@ func validateAndSetupProxyMode(runFlags *RunFlags) error {
 // resolveTransportType selects the appropriate transport type based on flags and metadata.
 // Uses a type assertion with nil check to guard against typed nil pointers wrapped
 // in a non-nil interface (e.g., nil *ImageMetadata returned as ServerMetadata).
-func resolveTransportType(runFlags *RunFlags, serverMetadata regtypes.ServerMetadata) string {
+//
+// When neither the flag nor the metadata sets a transport, uvx:// packages default
+// to stdio: Python MCP servers run through uvx are almost always stdio servers, and
+// the streamable-http default starts their container without stdin, so they exit
+// at once and get restarted in a loop. The stdio default is skipped when an
+// HTTP-only flag (--target-port, --stateless) says the server speaks HTTP, since
+// stdio would silently drop --target-port and fail at startup with --stateless.
+func resolveTransportType(runFlags *RunFlags, serverMetadata regtypes.ServerMetadata, serverOrImage string) string {
 	if runFlags.Transport != "" {
 		return runFlags.Transport
 	}
@@ -545,7 +651,19 @@ func resolveTransportType(runFlags *RunFlags, serverMetadata regtypes.ServerMeta
 			return t
 		}
 	}
+	if strings.HasPrefix(serverOrImage, runner.UVXScheme) && !hasHTTPOnlyFlags(runFlags) {
+		slog.Warn("no --transport given for a uvx:// package, using stdio; "+
+			"pass --transport streamable-http or --transport sse if the server speaks HTTP",
+			"package", serverOrImage)
+		return types.TransportTypeStdio.String()
+	}
 	return defaultTransportType
+}
+
+// hasHTTPOnlyFlags reports whether the run flags include an option that only
+// applies to the SSE or streamable-http transports.
+func hasHTTPOnlyFlags(runFlags *RunFlags) bool {
+	return runFlags.TargetPort != 0 || runFlags.Stateless
 }
 
 // resolveServerName resolves the server name for telemetry from flags or metadata
@@ -569,6 +687,27 @@ func loadToolsOverrideConfig(toolsOverridePath string) (map[string]runner.ToolOv
 		return nil, fmt.Errorf("failed to load tools override: %w", err)
 	}
 	return *loadedToolsOverride, nil
+}
+
+// loadInstructionsConfig reads the instructions file and pairs its text with
+// the mode. It returns nil when no file is given.
+func loadInstructionsConfig(path, mode string) (*instructions.Config, error) {
+	if path == "" {
+		if mode != "" {
+			return nil, fmt.Errorf("--instructions-mode requires --instructions-file")
+		}
+		return nil, nil
+	}
+	// #nosec G304 -- path is the user-supplied --instructions-file flag
+	value, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read instructions file: %w", err)
+	}
+	loaded := &instructions.Config{Mode: instructions.Mode(mode), Value: string(value)}
+	if err := loaded.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid instructions: %w", err)
+	}
+	return loaded, nil
 }
 
 // loadAndMergeWebhookConfigs loads, merges, and validates webhook configuration files.
@@ -623,13 +762,14 @@ func configureRemoteHeaderOptions(runFlags *RunFlags) ([]runner.RunConfigBuilder
 // It validates the configuration to prevent shell injection when values
 // are interpolated into Dockerfile templates.
 func configureRuntimeOptions(runFlags *RunFlags) ([]runner.RunConfigBuilderOption, error) {
-	if runFlags.RuntimeImage == "" && len(runFlags.RuntimeAddPackages) == 0 {
+	if runFlags.RuntimeImage == "" && len(runFlags.RuntimeAddPackages) == 0 && len(runFlags.BuildWith) == 0 {
 		return nil, nil
 	}
 
 	runtimeConfig := &templates.RuntimeConfig{
 		BuilderImage:       runFlags.RuntimeImage,
 		AdditionalPackages: runFlags.RuntimeAddPackages,
+		BuildWith:          runFlags.BuildWith,
 	}
 	if err := runtimeConfig.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid runtime configuration: %w", err)
@@ -646,6 +786,7 @@ func buildRunnerConfig(
 	validatedHost string,
 	rt runtime.Deployer,
 	imageURL string,
+	serverOrImage string,
 	serverMetadata regtypes.ServerMetadata,
 	envVars map[string]string,
 	envVarValidator runner.EnvVarValidator,
@@ -654,7 +795,7 @@ func buildRunnerConfig(
 	appConfig *cfg.Config,
 	extraOpts ...runner.RunConfigBuilderOption,
 ) (*runner.RunConfig, error) {
-	transportType := resolveTransportType(runFlags, serverMetadata)
+	transportType := resolveTransportType(runFlags, serverMetadata, serverOrImage)
 	serverName := resolveServerName(runFlags, serverMetadata)
 
 	// Use type assertion with nil check to guard against typed nil pointers
@@ -689,9 +830,13 @@ func buildRunnerConfig(
 		runner.WithPermissionProfileNameOrPath(runFlags.PermissionProfile),
 		runner.WithNetworkIsolation(runFlags.IsolateNetwork),
 		runner.WithAllowDockerGateway(runFlags.AllowDockerGateway),
+		runner.WithReadOnlyRootfs(runFlags.ReadOnlyRootfs),
 		runner.WithTrustProxyHeaders(runFlags.TrustProxyHeaders),
+		runner.WithStrictProtocolValidation(runFlags.StrictProtocolValidation),
 		runner.WithStateless(runFlags.Stateless),
 		runner.WithSessionTTL(runFlags.SessionTTL),
+		runner.WithMaxRequestBodySize(runFlags.MaxRequestBodySize),
+		runner.WithProxyReadTimeout(runFlags.ProxyReadTimeout),
 		runner.WithEndpointPrefix(runFlags.EndpointPrefix),
 		runner.WithNetworkMode(runFlags.Network),
 		runner.WithK8sPodPatch(runFlags.K8sPodPatch),
@@ -714,6 +859,13 @@ func buildRunnerConfig(
 	if err != nil {
 		return nil, err
 	}
+
+	// Load the instructions before the middleware options below, which read them
+	instructionsConfig, err := loadInstructionsConfig(runFlags.InstructionsFile, runFlags.InstructionsMode)
+	if err != nil {
+		return nil, err
+	}
+	opts = append(opts, runner.WithInstructions(instructionsConfig))
 
 	// Configure remote header forwarding options
 	remoteHeaderOpts, err := configureRemoteHeaderOptions(runFlags)
@@ -842,6 +994,9 @@ func configureMiddlewareAndOptions(
 			finalOtelSamplingRate, runFlags.OtelHeaders, runFlags.OtelInsecure, finalOtelEnvironmentVariables,
 			runFlags.OtelUseLegacyAttributes,
 		),
+		// Applied after the telemetry config it records onto.
+		runner.WithMetricsOnTransportPort(runFlags.metricsOnTransportPort),
+		runner.WithSampleUnsampledParents(runFlags.OtelSampleUnsampledParents),
 		runner.WithToolsFilter(runFlags.ToolsFilter))
 
 	// Process environment files
@@ -1001,7 +1156,19 @@ func getRemoteAuthFromRemoteServerMetadata(
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve bearer token: %w", err)
 	}
-	authCfg.BearerToken = resolvedBearerToken
+
+	bearerToken, err := authsecrets.ProcessSecret(runFlags.Name, resolvedBearerToken, authsecrets.TokenTypeBearerToken)
+	if err != nil {
+		if errors.Is(err, secrets.ErrSecretsNotSetup) {
+			return nil, fmt.Errorf(
+				"failed to process bearer token: run 'thv secret setup', or pass a NAME,target=bearer_token reference "+
+					"with TOOLHIVE_SECRETS_PROVIDER=environment and TOOLHIVE_SECRET_<NAME> set: %w",
+				err,
+			)
+		}
+		return nil, fmt.Errorf("failed to process bearer token: %w", err)
+	}
+	authCfg.BearerToken = bearerToken
 	authCfg.BearerTokenFile = f.RemoteAuthBearerTokenFile
 
 	return authCfg, nil
@@ -1156,19 +1323,23 @@ func getTelemetryFromFlags(cmd *cobra.Command, config *cfg.Config, otelEndpoint 
 
 // createOIDCConfig creates an OIDC configuration if any OIDC parameters are provided
 func createOIDCConfig(oidcIssuer, oidcAudience, oidcJwksURL, oidcIntrospectionURL,
-	oidcClientID, oidcClientSecret, resourceURL string, allowPrivateIP bool, scopes []string) *auth.TokenValidatorConfig {
+	oidcClientID, oidcClientSecret, resourceURL, caCertPath, authTokenFile string,
+	allowPrivateIP, insecureAllowHTTP bool, scopes []string) *auth.TokenValidatorConfig {
 	if oidcIssuer != "" || oidcAudience != "" || oidcJwksURL != "" || oidcIntrospectionURL != "" ||
 		oidcClientID != "" || oidcClientSecret != "" || resourceURL != "" {
 		return &auth.TokenValidatorConfig{
-			Issuer:           oidcIssuer,
-			Audience:         oidcAudience,
-			JWKSURL:          oidcJwksURL,
-			IntrospectionURL: oidcIntrospectionURL,
-			ClientID:         oidcClientID,
-			ClientSecret:     oidcClientSecret,
-			ResourceURL:      resourceURL,
-			AllowPrivateIP:   allowPrivateIP,
-			Scopes:           scopes,
+			Issuer:            oidcIssuer,
+			Audience:          oidcAudience,
+			JWKSURL:           oidcJwksURL,
+			IntrospectionURL:  oidcIntrospectionURL,
+			ClientID:          oidcClientID,
+			ClientSecret:      oidcClientSecret,
+			ResourceURL:       resourceURL,
+			CACertPath:        caCertPath,
+			AuthTokenFile:     authTokenFile,
+			AllowPrivateIP:    allowPrivateIP,
+			InsecureAllowHTTP: insecureAllowHTTP,
+			Scopes:            scopes,
 		}
 	}
 	return nil

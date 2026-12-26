@@ -13,14 +13,23 @@ import (
 
 	"github.com/stacklok/toolhive-core/httperr"
 	regtypes "github.com/stacklok/toolhive-core/registry/types"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills/gitresolver"
 )
 
 // registryResolveResult holds the outcome of a registry skill name lookup.
 // Exactly one of OCIRef or GitURL will be set.
 type registryResolveResult struct {
-	OCIRef nameref.Reference
+	OCIRef *oci.Reference
 	GitURL string // raw git:// URL for installFromGit
+	// Name is the catalog entry's skill name, lowercased the way local skill
+	// names are. A git install checks SKILL.md against it rather than against
+	// the repository name, which a catalog entry is free to differ from.
+	Name string
+	// Provenance is the expected signer identity the catalog entry declares
+	// for this skill, if any (RFC THV-0080 follow-up #6310). nil when the
+	// entry declares none.
+	Provenance *regtypes.Provenance
 }
 
 // resolveFromRegistry attempts to resolve a skill name by querying the
@@ -78,7 +87,7 @@ func (s *service) resolveFromRegistry(name string) (*registryResolveResult, erro
 		)
 	}
 
-	return resolveRegistryPackages(name, matches[0].Packages)
+	return resolveRegistryPackages(name, matches[0])
 }
 
 // splitQualifiedName splits "namespace/name" into (namespace, name).
@@ -212,25 +221,30 @@ func preferredGitRef(pkg regtypes.SkillPackage) string {
 }
 
 // resolveRegistryPackages selects the best installable package from a registry
-// entry. OCI packages are preferred; git is the fallback.
-func resolveRegistryPackages(name string, packages []regtypes.SkillPackage) (*registryResolveResult, error) {
+// entry. OCI packages are preferred; git is the fallback. The entry's
+// declared provenance (if any) is carried onto the result regardless of
+// which package type is chosen.
+func resolveRegistryPackages(name string, sk regtypes.Skill) (*registryResolveResult, error) {
 	// Try OCI packages first (preferred).
-	for _, pkg := range packages {
+	for _, pkg := range sk.Packages {
 		if pkg.RegistryType == "oci" && pkg.Identifier != "" {
-			ref, parseErr := nameref.ParseReference(pkg.Identifier)
-			if parseErr != nil {
+			ref, parseErr := oci.ParseRef(pkg.Identifier)
+			if parseErr != nil || !ref.HasRegistry() {
 				id := truncate(pkg.Identifier, 256)
+				if parseErr == nil {
+					parseErr = fmt.Errorf("missing explicit registry host")
+				}
 				return nil, httperr.WithCode(
 					fmt.Errorf("registry skill %q has invalid OCI identifier %q: %w", name, id, parseErr),
 					http.StatusUnprocessableEntity,
 				)
 			}
-			return &registryResolveResult{OCIRef: ref}, nil
+			return &registryResolveResult{OCIRef: &ref, Name: strings.ToLower(sk.Name), Provenance: sk.Provenance}, nil
 		}
 	}
 
 	// Fallback: look for git packages.
-	for _, pkg := range packages {
+	for _, pkg := range sk.Packages {
 		if pkg.RegistryType == "git" && pkg.URL != "" {
 			gitURL, gitErr := buildGitReferenceFromRegistryURL(pkg.URL)
 			if gitErr != nil {
@@ -243,7 +257,7 @@ func resolveRegistryPackages(name string, packages []regtypes.SkillPackage) (*re
 			if pkg.Subfolder != "" {
 				gitURL += "#" + pkg.Subfolder
 			}
-			return &registryResolveResult{GitURL: gitURL}, nil
+			return &registryResolveResult{GitURL: gitURL, Name: strings.ToLower(sk.Name), Provenance: sk.Provenance}, nil
 		}
 	}
 

@@ -19,7 +19,7 @@ Remove a client from MCP server configuration.
 
 Valid clients:
   - amp-cli: Sourcegraph Amp CLI
-  - antigravity: Google Antigravity IDE
+  - antigravity: Google Antigravity (App, IDE, CLI)
   - claude-code: Claude Code CLI
   - cline: VS Code Cline extension
   - codex: OpenAI Codex CLI
@@ -34,7 +34,9 @@ Valid clients:
   - lm-studio: LM Studio application
   - mistral-vibe: Mistral Vibe IDE
   - opencode: OpenCode editor
-  - roo-code: VS Code Roo Code extension (deprecated)
+  - pi: Pi coding agent
+  - qoder: Qoder IDE
+  - t3-code: T3 Code
   - trae: Trae IDE
   - vscode: Visual Studio Code
   - vscode-insider: Visual Studio Code Insiders
@@ -50,14 +52,14 @@ thv client remove [client] [flags]
 ### Options
 
 ```
-      --group strings   Remove client from specified groups (if not set, removes all workloads from the client)
-  -h, --help            help for remove
+      --group strings       Remove client from specified groups (if not set, removes all workloads from the client)
+  -h, --help[=true|false]   help for remove
 ```
 
 ### Options inherited from parent commands
 
 ```
-      --debug   Enable debug mode
+      --debug[=true|false]   Enable debug mode
 ```
 
 ### SEE ALSO

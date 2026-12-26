@@ -197,6 +197,9 @@ func buildDiscoveryHTTPClient(client *http.Client) *http.Client {
 		Transport: &http.Transport{
 			TLSHandshakeTimeout:   5 * time.Second,
 			ResponseHeaderTimeout: 5 * time.Second,
+			IdleConnTimeout:       idleConnTimeout,
+			MaxIdleConns:          maxIdleConns,
+			MaxIdleConnsPerHost:   maxIdleConnsPerHost,
 		},
 	}
 }
@@ -209,7 +212,9 @@ func buildDiscoveryHTTPClient(client *http.Client) *http.Client {
 // discovery document URL (for example a multi-tenant IdP that does not
 // advertise the tenant-aware path at {issuer}/.well-known/...). The same
 // RFC 8414 §3.3 issuer-equality check is enforced: the returned metadata's
-// issuer field must exactly match the caller-supplied expectedIssuer.
+// issuer field must match the caller-supplied expectedIssuer byte for byte,
+// except that an origin-only issuer may differ by a trailing "/" (see
+// IssuersEqual).
 //
 // If client is nil, the same bounded default client used by
 // FetchAuthorizationServerMetadata is constructed. A 10 s per-call timeout
@@ -310,12 +315,39 @@ func fetchDiscoveryDocument(
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
 
-	// RFC 8414 §3.3: the issuer in the metadata MUST exactly match the caller's expected issuer.
-	if metadata.Issuer != expectedIssuer {
+	// RFC 8414 §3.3: the issuer in the metadata MUST match the caller's expected issuer.
+	if !IssuersEqual(expectedIssuer, metadata.Issuer) {
 		return nil, fmt.Errorf("issuer mismatch (RFC 8414 §3.3): expected %q, got %q", expectedIssuer, metadata.Issuer)
 	}
 
 	return &metadata, nil
+}
+
+// IssuersEqual reports whether expected and got identify the same OAuth 2.0
+// authorization server issuer under RFC 8414 §3.3.
+//
+// Comparison is byte-exact, except that an origin-only issuer (no path, query,
+// fragment, userinfo, or opaque component) may be written with either an empty
+// path or "/" per RFC 3986 §6.2.3 (for example, "https://example.com" and
+// "https://example.com/" are considered equal, as servers such as FastMCP's
+// OAuth proxy publish a trailing slash for root deployments). Scheme, host,
+// and port must still match exactly, and any issuer with a non-root path
+// requires byte-exact equality including any trailing slash so mix-up
+// protection is not weakened.
+func IssuersEqual(expected, got string) bool {
+	if expected == got {
+		return true
+	}
+	e, errE := url.Parse(expected)
+	g, errG := url.Parse(got)
+	if errE != nil || errG != nil {
+		return false
+	}
+	originOnly := func(u *url.URL) bool {
+		return u.Host != "" && (u.Path == "" || u.Path == "/") &&
+			u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.User == nil && u.Opaque == ""
+	}
+	return originOnly(e) && originOnly(g) && e.Scheme == g.Scheme && e.Host == g.Host
 }
 
 // AuthorizationServerMetadata represents the OAuth 2.0 Authorization Server Metadata
@@ -325,8 +357,8 @@ type AuthorizationServerMetadata struct {
 	Issuer string `json:"issuer"`
 
 	// AuthorizationEndpoint is the URL of the authorization endpoint (RECOMMENDED).
-	// Note: No omitempty to maintain backward compatibility with existing JSON serialization.
-	AuthorizationEndpoint string `json:"authorization_endpoint"`
+	// It is omitted for token-only authorization servers.
+	AuthorizationEndpoint string `json:"authorization_endpoint,omitempty"`
 
 	// TokenEndpoint is the URL of the token endpoint (RECOMMENDED).
 	// Note: No omitempty to maintain backward compatibility with existing JSON serialization.
@@ -338,6 +370,9 @@ type AuthorizationServerMetadata struct {
 
 	// RegistrationEndpoint is the URL of the Dynamic Client Registration endpoint (OPTIONAL).
 	RegistrationEndpoint string `json:"registration_endpoint,omitempty"`
+
+	// DeviceAuthorizationEndpoint is the RFC 8628 device authorization endpoint (OPTIONAL).
+	DeviceAuthorizationEndpoint string `json:"device_authorization_endpoint,omitempty"`
 
 	// IntrospectionEndpoint is the URL of the token introspection endpoint (OPTIONAL, RFC 7662).
 	IntrospectionEndpoint string `json:"introspection_endpoint,omitempty"`
@@ -352,11 +387,19 @@ type AuthorizationServerMetadata struct {
 	// GrantTypesSupported lists the grant types supported (OPTIONAL).
 	GrantTypesSupported []string `json:"grant_types_supported,omitempty"`
 
+	// AuthorizationGrantProfilesSupported lists the JWT authorization grant
+	// profiles the token endpoint redeems (OPTIONAL).
+	AuthorizationGrantProfilesSupported []string `json:"authorization_grant_profiles_supported,omitempty"`
+
 	// CodeChallengeMethodsSupported lists the PKCE code challenge methods supported (OPTIONAL).
 	CodeChallengeMethodsSupported []string `json:"code_challenge_methods_supported,omitempty"`
 
 	// TokenEndpointAuthMethodsSupported lists the authentication methods supported at the token endpoint (OPTIONAL).
 	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported,omitempty"`
+
+	// TokenEndpointAuthSigningAlgValuesSupported lists the JWS algorithms supported
+	// for private_key_jwt client assertions (RFC 8414).
+	TokenEndpointAuthSigningAlgValuesSupported []string `json:"token_endpoint_auth_signing_alg_values_supported,omitempty"`
 
 	// ScopesSupported lists the OAuth 2.0 scope values supported (RECOMMENDED per RFC 8414).
 	// For MCP authorization servers, this typically includes "openid" and "offline_access".
@@ -365,6 +408,10 @@ type AuthorizationServerMetadata struct {
 	// ClientIDMetadataDocumentSupported indicates the server accepts HTTPS URLs as client_id
 	// values per draft-ietf-oauth-client-id-metadata-document.
 	ClientIDMetadataDocumentSupported bool `json:"client_id_metadata_document_supported,omitempty"`
+
+	// AuthorizationResponseIssParameterSupported indicates the server includes the iss
+	// parameter in every authorization response, success and error alike (RFC 9207 section 3).
+	AuthorizationResponseIssParameterSupported bool `json:"authorization_response_iss_parameter_supported,omitempty"`
 }
 
 // OIDCDiscoveryDocument represents the OpenID Connect Discovery 1.0 document.
@@ -390,7 +437,8 @@ func (d *OIDCDiscoveryDocument) Validate(isOIDC bool) error {
 	if d.Issuer == "" {
 		return ErrMissingIssuer
 	}
-	if d.AuthorizationEndpoint == "" {
+	tokenOnly := !isOIDC && d.AuthorizationEndpoint == "" && d.SupportsGrantType(GrantTypeTokenExchange)
+	if d.AuthorizationEndpoint == "" && !tokenOnly {
 		return ErrMissingAuthorizationEndpoint
 	}
 	if d.TokenEndpoint == "" {

@@ -155,22 +155,28 @@ func TestEmbeddedAuthServer_AuthorizationFlow(t *testing.T) {
 
 	t.Run("Authorization endpoint redirects to upstream IDP", func(t *testing.T) {
 		params := url.Values{
-			"response_type": {"code"},
-			"client_id":     {clientID},
-			"redirect_uri":  {"http://localhost:8080/callback"},
-			"scope":         {"openid"},
-			"state":         {"test-state-12345"},
-			"resource":      {cfg.AllowedAudiences[0]}, // RFC 8707 resource
+			"response_type":         {"code"},
+			"client_id":             {clientID},
+			"redirect_uri":          {"http://localhost:8080/callback"},
+			"scope":                 {"openid"},
+			"state":                 {"test-state-12345"},
+			"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
+			"code_challenge_method": {"S256"},
+			"resource":              {cfg.AllowedAudiences[0]}, // RFC 8707 resource
 		}
 
 		resp, err := client.StartAuthorization(params)
 		require.NoError(t, err)
-		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode, "authorization requires consent")
+		approved, err := client.ApproveConsent(resp, cfg.Issuer)
+		require.NoError(t, resp.Body.Close())
+		require.NoError(t, err)
+		defer approved.Body.Close()
 
-		// Should redirect to upstream IDP
-		assert.Equal(t, http.StatusFound, resp.StatusCode)
+		// Approval redirects to the upstream IDP.
+		assert.Equal(t, http.StatusSeeOther, approved.StatusCode)
 
-		location := resp.Header.Get("Location")
+		location := approved.Header.Get("Location")
 		assert.NotEmpty(t, location)
 
 		// Verify redirect points to upstream authorization endpoint
@@ -180,26 +186,29 @@ func TestEmbeddedAuthServer_AuthorizationFlow(t *testing.T) {
 		assert.Contains(t, redirectURL.Path, "/authorize")
 	})
 
-	t.Run("Authorization without resource parameter returns error", func(t *testing.T) {
+	t.Run("Authorization without resource defaults to sole audience", func(t *testing.T) {
 		params := url.Values{
-			"response_type": {"code"},
-			"client_id":     {clientID},
-			"redirect_uri":  {"http://localhost:8080/callback"},
-			"scope":         {"openid"},
-			"state":         {"test-state-no-resource"},
+			"response_type":         {"code"},
+			"client_id":             {clientID},
+			"redirect_uri":          {"http://localhost:8080/callback"},
+			"scope":                 {"openid"},
+			"state":                 {"test-state-no-resource"},
+			"code_challenge":        {"n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg"},
+			"code_challenge_method": {"S256"},
 			// Missing resource parameter
 		}
 
 		resp, err := client.StartAuthorization(params)
 		require.NoError(t, err)
-		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode, "authorization requires consent")
+		approved, err := client.ApproveConsent(resp, cfg.Issuer)
+		require.NoError(t, resp.Body.Close())
+		require.NoError(t, err)
+		defer approved.Body.Close()
 
-		// MCP compliance requires resource parameter (RFC 8707)
-		// Should return error redirect or direct error response
-		assert.True(t,
-			resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusFound,
-			"should reject request without resource parameter",
-		)
+		// A sole configured audience is unambiguous without an explicit resource.
+		assert.Equal(t, http.StatusSeeOther, approved.StatusCode)
+		assert.Contains(t, approved.Header.Get("Location"), upstream.URL())
 	})
 }
 
@@ -239,15 +248,19 @@ func TestEmbeddedAuthServer_CallbackCompletesAuthorization(t *testing.T) {
 	}
 	resp, err := client.StartAuthorization(authParams)
 	require.NoError(t, err)
-	location := resp.Header.Get("Location")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	approved, err := client.ApproveConsent(resp, cfg.Issuer)
 	require.NoError(t, resp.Body.Close())
-	require.Equal(t, http.StatusFound, resp.StatusCode, "authorize should redirect to the upstream")
+	require.NoError(t, err)
+	location := approved.Header.Get("Location")
+	require.NoError(t, approved.Body.Close())
+	require.Equal(t, http.StatusSeeOther, approved.StatusCode, "consent approval should redirect to the upstream")
 	internalState := stateParam(t, location)
 	require.NotEmpty(t, internalState, "authorize must thread an internal state to the upstream")
 
 	// Callback: with only one upstream in the chain, the server exchanges the code
 	// and issues the authorization code back to the client.
-	cbResp, err := client.Callback("mock-auth-code", internalState)
+	cbResp, err := client.ReturnFromUpstream(location, "mock-auth-code")
 	require.NoError(t, err)
 	defer cbResp.Body.Close()
 
@@ -278,6 +291,10 @@ func TestEmbeddedAuthServer_MultiUpstreamChain(t *testing.T) {
 			helpers.NewOAuth2Upstream("provider-b", upstreamB.URL()),
 		}),
 	)
+	// Each upstream gets a callback route of its own, so the route a response
+	// arrives on says which upstream answered.
+	cfg.Upstreams[0].OAuth2Config.RedirectURI = cfg.Issuer + "/oauth/callback/provider-a"
+	cfg.Upstreams[1].OAuth2Config.RedirectURI = cfg.Issuer + "/oauth/callback/provider-b"
 	authServer := helpers.NewEmbeddedAuthServer(ctx, t, cfg)
 
 	server := httptest.NewServer(authServer.Handler())
@@ -301,15 +318,23 @@ func TestEmbeddedAuthServer_MultiUpstreamChain(t *testing.T) {
 	// Leg 1: authorize → redirect to the first upstream.
 	resp, err := client.StartAuthorization(authParams)
 	require.NoError(t, err)
-	locA := resp.Header.Get("Location")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	approved, err := client.ApproveConsent(resp, cfg.Issuer)
 	require.NoError(t, resp.Body.Close())
-	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.NoError(t, err)
+	locA := approved.Header.Get("Location")
+	require.NoError(t, approved.Body.Close())
+	require.Equal(t, http.StatusSeeOther, approved.StatusCode)
 	assert.Contains(t, locA, upstreamA.URL(), "first leg targets provider-a")
 	stateA := stateParam(t, locA)
 	require.NotEmpty(t, stateA)
 
+	// Each leg's callback follows the redirect_uri the auth server sent to that
+	// upstream.
+	require.Equal(t, "/oauth/callback/provider-a", redirectPath(t, locA))
+
 	// Leg 1 callback → chain continues, redirect onward to the second upstream.
-	cbA, err := client.Callback("code-a", stateA)
+	cbA, err := client.ReturnFromUpstream(locA, "code-a")
 	require.NoError(t, err)
 	locB := cbA.Header.Get("Location")
 	require.NoError(t, cbA.Body.Close())
@@ -318,9 +343,17 @@ func TestEmbeddedAuthServer_MultiUpstreamChain(t *testing.T) {
 	stateB := stateParam(t, locB)
 	require.NotEmpty(t, stateB)
 	require.NotEqual(t, stateA, stateB, "each leg uses a fresh internal state")
+	require.Equal(t, "/oauth/callback/provider-b", redirectPath(t, locB))
+
+	// Leg 2's state arriving on provider-a's route (a response from the wrong upstream) is refused
+	// and leaves the leg intact for the real provider-b response.
+	mixedUp, err := client.Callback(redirectPath(t, locA), "code-from-a", stateB)
+	require.NoError(t, err)
+	require.NoError(t, mixedUp.Body.Close())
+	require.Equal(t, http.StatusBadRequest, mixedUp.StatusCode)
 
 	// Leg 2 callback → chain complete, authorization code issued to the client.
-	cbB, err := client.Callback("code-b", stateB)
+	cbB, err := client.ReturnFromUpstream(locB, "code-b")
 	require.NoError(t, err)
 	defer cbB.Body.Close()
 
@@ -358,6 +391,17 @@ func stateParam(t *testing.T, location string) string {
 	u, err := url.Parse(location)
 	require.NoError(t, err)
 	return u.Query().Get("state")
+}
+
+// redirectPath returns the path of the redirect_uri that the upstream
+// authorization request in location carries.
+func redirectPath(t *testing.T, location string) string {
+	t.Helper()
+	u, err := url.Parse(location)
+	require.NoError(t, err)
+	redirect, err := url.Parse(u.Query().Get("redirect_uri"))
+	require.NoError(t, err)
+	return redirect.Path
 }
 
 // pkceS256Challenge returns a valid S256 code challenge for a fixed verifier. The
@@ -459,10 +503,7 @@ func TestEmbeddedAuthServer_TokenEndpoint(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Equal(t, http.StatusBadRequest, statusCode)
-		assert.Contains(t, result, "error")
-		// fosite returns "invalid_request" for malformed requests
-		// that don't match any valid grant type handler
-		assert.Contains(t, []string{"unsupported_grant_type", "invalid_request"}, result["error"])
+		assert.Equal(t, "unsupported_grant_type", result["error"])
 	})
 
 	t.Run("Token request without required params returns error", func(t *testing.T) {
@@ -477,7 +518,7 @@ func TestEmbeddedAuthServer_TokenEndpoint(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Equal(t, http.StatusBadRequest, statusCode)
-		assert.Contains(t, result, "error")
+		assert.Equal(t, "invalid_client", result["error"])
 	})
 }
 
@@ -697,12 +738,14 @@ func TestEmbeddedAuthServer_BaselineClientScopes_RegressionForDCRScopeNarrowing(
 		// registered client only had "openid" in its scope set. Post-fix: the
 		// client has "openid offline_access" so the authorize request succeeds.
 		params := url.Values{
-			"response_type": {"code"},
-			"client_id":     {clientID},
-			"redirect_uri":  {"http://localhost:8080/callback"},
-			"scope":         {"openid offline_access"},
-			"state":         {"test-state-baseline-regression"},
-			"resource":      {cfg.AllowedAudiences[0]},
+			"response_type":         {"code"},
+			"client_id":             {clientID},
+			"redirect_uri":          {"http://localhost:8080/callback"},
+			"scope":                 {"openid offline_access"},
+			"state":                 {"test-state-baseline-regression"},
+			"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
+			"code_challenge_method": {"S256"},
+			"resource":              {cfg.AllowedAudiences[0]},
 		}
 
 		resp, err := client.StartAuthorization(params)
@@ -712,11 +755,14 @@ func TestEmbeddedAuthServer_BaselineClientScopes_RegressionForDCRScopeNarrowing(
 			resp.Body.Close()
 		}()
 
-		// Must redirect to upstream — NOT a 400 invalid_scope.
-		assert.Equal(t, http.StatusFound, resp.StatusCode,
-			"authorize must accept the full scope set that includes the baseline; pre-fix this returned 400 invalid_scope")
+		// Must reach the upstream after consent — NOT a 400 invalid_scope.
+		require.Equal(t, http.StatusOK, resp.StatusCode, "authorize must accept the baseline scope set")
+		approved, err := client.ApproveConsent(resp, cfg.Issuer)
+		require.NoError(t, err)
+		defer approved.Body.Close()
+		assert.Equal(t, http.StatusSeeOther, approved.StatusCode)
 
-		location := resp.Header.Get("Location")
+		location := approved.Header.Get("Location")
 		assert.NotEmpty(t, location)
 
 		redirectURL, err := url.Parse(location)

@@ -199,6 +199,40 @@ type Monitor interface {
 	StopMonitoring()
 }
 
+// SocketConfig holds optional socket path overrides for container runtimes,
+// read from the container_runtime block of the ToolHive config file. When set,
+// these paths take precedence over auto-detection but not over environment
+// variables (TOOLHIVE_PODMAN_SOCKET, TOOLHIVE_DOCKER_SOCKET, etc.).
+//
+// It lives here rather than in pkg/config because pkg/config transitively
+// imports the Docker SDK client package that consumes it.
+type SocketConfig struct {
+	PodmanSocket string `yaml:"podman_socket,omitempty"`
+	DockerSocket string `yaml:"docker_socket,omitempty"`
+	ColimaSocket string `yaml:"colima_socket,omitempty"`
+	KiriSocket   string `yaml:"kiri_socket,omitempty"`
+}
+
+// SocketFor returns the configured socket path for the given runtime type, or
+// an empty string if none is configured. Each runtime only ever consults its
+// own field, so a stale override for one runtime cannot block discovery of
+// another.
+func (c SocketConfig) SocketFor(rt Type) string {
+	switch rt {
+	case TypePodman:
+		return c.PodmanSocket
+	case TypeDocker:
+		return c.DockerSocket
+	case TypeColima:
+		return c.ColimaSocket
+	case TypeKiri:
+		return c.KiriSocket
+	case TypeKubernetes, TypeApple:
+		return ""
+	}
+	return ""
+}
+
 // Type represents the type of container runtime
 type Type string
 
@@ -211,7 +245,85 @@ const (
 	TypeKubernetes Type = "kubernetes"
 	// TypeColima represents the Colima runtime
 	TypeColima Type = "colima"
+	// TypeApple represents Apple's macOS native container runtime
+	TypeApple Type = "apple"
+	// TypeKiri represents the Kiri runtime
+	TypeKiri Type = "kiri"
 )
+
+// HostGatewayResolver is an optional capability interface implemented by runtimes
+// that can resolve the hostname or IP address a container should use to reach
+// services listening on the host machine (for example, "host.docker.internal",
+// "host.containers.internal", or Apple's vmnet gateway IP).
+type HostGatewayResolver interface {
+	HostGateway(ctx context.Context) (string, error)
+}
+
+// OrphanCleaner is an optional capability interface implemented by runtimes
+// whose isolated sidecars and networks can outlive an externally deleted
+// primary container. Implementations must only remove verified auxiliary
+// resources belonging to containerName, must never delete a primary workload
+// container, and must return an error if a primary container belonging to
+// workloadName appears (for example from a concurrent deployment).
+type OrphanCleaner interface {
+	CleanupOrphanedResources(ctx context.Context, workloadName, containerName string) error
+}
+
+// AtomicDeployRollback is an optional capability interface implemented by
+// runtimes whose DeployWorkload rolls back all resources it created (including
+// post-creation failures) using deployment-scoped ownership checks. Callers
+// should not run generic DeleteWorkloads cleanup when DeployWorkload fails on
+// such a runtime, because that could delete a concurrent winning deployment.
+type AtomicDeployRollback interface {
+	HasAtomicDeployRollback() bool
+}
+
+// ExactContainerRuntime is an optional capability interface implemented by
+// runtimes that can inspect, attach, stream logs, stop, or remove a workload
+// by its exact resolved container ID while verifying its expected canonical
+// workload basename. This avoids ambiguous basename-first re-resolution across
+// manager, transport, and monitor boundaries when one workload's container ID
+// collides with another workload's basename.
+type ExactContainerRuntime interface {
+	StopContainerByID(ctx context.Context, containerID, expectedBaseName string) error
+	RemoveContainerByID(ctx context.Context, containerID, expectedBaseName string) error
+	AttachToContainerByID(ctx context.Context, containerID, expectedBaseName string) (io.WriteCloser, io.ReadCloser, error)
+	IsContainerRunningByID(ctx context.Context, containerID, expectedBaseName string) (bool, error)
+	GetContainerInfoByID(ctx context.Context, containerID, expectedBaseName string) (ContainerInfo, error)
+	GetContainerLogsByID(ctx context.Context, containerID, expectedBaseName string, follow bool, lines int) (string, error)
+}
+
+// Typer is an optional capability interface implemented by runtimes that
+// report their concrete runtime.Type.
+type Typer interface {
+	RuntimeType() Type
+}
+
+// FamilyName returns the registered runtime family name for t ("docker" for
+// Docker-compatible runtimes, "apple" for Apple container, "kubernetes" for
+// Kubernetes), or "" when unknown.
+func (t Type) FamilyName() string {
+	switch t {
+	case TypeDocker, TypePodman, TypeColima, TypeKiri:
+		return string(TypeDocker)
+	case TypeApple:
+		return string(TypeApple)
+	case TypeKubernetes:
+		return string(TypeKubernetes)
+	default:
+		return ""
+	}
+}
+
+// Family returns the registered runtime family name for rt ("docker",
+// "apple", "kubernetes"), or "" if rt does not implement Typer.
+func Family(rt any) string {
+	typer, ok := rt.(Typer)
+	if !ok {
+		return ""
+	}
+	return typer.RuntimeType().FamilyName()
+}
 
 // MountType represents the type of mount
 type MountType string
@@ -242,12 +354,33 @@ type PermissionConfig struct {
 	SecurityOpt []string
 	// Privileged indicates whether the container should run in privileged mode
 	Privileged bool
+	// ReadOnlyRootfs mounts the container's root filesystem as read-only
+	ReadOnlyRootfs bool
 }
+
+// IngressTokenHeader carries DeployWorkloadOptions.IngressToken from the proxy
+// runner to the ingress proxy of a network-isolated workload.
+const IngressTokenHeader = "X-ToolHive-Ingress-Token" //nolint:gosec // G101: a header name, not a credential
+
+// IngressRefusedHeader marks a response in which the ingress proxy of a
+// network-isolated workload refused the request itself, as it does a request
+// without the ingress token. The ingress strips it from the MCP server's
+// responses, so its presence always means the ingress refused the request.
+const IngressRefusedHeader = "X-ToolHive-Ingress-Refused"
 
 // DeployWorkloadOptions represents configuration options for deploying a workload.
 // These options control how the workload is deployed, including networking,
 // platform-specific configurations, and communication settings.
 type DeployWorkloadOptions struct {
+	// TargetPort is the container port serving the MCP HTTP/SSE transport.
+	// Zero for stdio workloads or callers that do not set it explicitly.
+	TargetPort int
+
+	// Auxiliary marks a trusted internal auxiliary deployment (such as the MCP
+	// Inspector or local TEI embedding container) that is permitted to carry the
+	// toolhive-auxiliary label. Never set by ordinary workload deploys.
+	Auxiliary bool
+
 	// ExposedPorts is a map of container ports to expose
 	// The key is in the format "port/protocol" (e.g., "8080/tcp")
 	// The value is an empty struct (not used)
@@ -279,13 +412,32 @@ type DeployWorkloadOptions struct {
 	// Only applicable to Kubernetes deployments.
 	ScalingConfig *ScalingConfig
 
-	// AllowDockerGateway permits outbound connections to Docker gateway addresses
-	// (host.docker.internal, gateway.docker.internal, 172.17.0.1). These are
-	// blocked by default in the egress proxy even when InsecureAllowAll is set.
-	// Only applicable to Docker deployments with network isolation enabled.
+	// AllowDockerGateway permits outbound connections to Docker/Podman host addresses
+	// (all daemon bridge gateways, runtime host-alias IPs, host.docker.internal,
+	// gateway.docker.internal, and host.containers.internal), and stops refusing
+	// the host's own interface addresses, which the permission profile then
+	// decides about. These are blocked by default in the egress proxy even when
+	// InsecureAllowAll is set.
+	// Only applicable to Docker/Podman deployments with network isolation enabled.
+	// Addresses are snapshotted at deployment; redeploy after runtime network changes.
 	// Gateway access is port-independent: it ignores the permission profile's
 	// allowed ports, so once enabled the gateway is reachable on any port.
+	// It also lets a profile that allows any host, and hosts matched by a
+	// wildcard allow_host entry, reach other containers on the runtime's bridge
+	// networks; loopback, link-local and cloud metadata addresses stay refused.
 	AllowDockerGateway bool
+
+	// IngressToken is set by DeployWorkload when it puts an ingress proxy in
+	// front of the workload. The ingress refuses every request that does not
+	// carry it in IngressTokenHeader, so only the caller, the proxy runner, can
+	// use the ingress. Empty means there is no ingress. It is a secret: never
+	// log or persist it.
+	IngressToken string
+
+	// ReadOnlyRootfs mounts the workload's root filesystem as read-only.
+	// Only applicable to Docker/Podman deployments; the Kubernetes runtime
+	// already sets readOnlyRootFilesystem on MCP server containers.
+	ReadOnlyRootfs bool
 
 	// RunConfigMCPServerGeneration is the monotonic version stamp from the source RunConfig
 	// (the MCPServer .metadata.generation). K8s runtime uses it to refuse apply when the

@@ -700,10 +700,12 @@ func TestFileStatusManager_ListWorkloads(t *testing.T) {
 			name: "auth_retrying workload is visible with listAll=false",
 			setup: func(f *fileStatusManager) error {
 				ctx := context.Background()
-				// Workloads in the AuthRetrying state are still functional
-				// and self-recovering, so default `thv list` should surface
-				// them alongside Running. Other non-Running statuses
-				// (Unhealthy, Unauthenticated, etc.) remain hidden.
+				// fileStatusManager.ListWorkloads handles non-remote workloads
+				// (remote workloads are dropped before filtering and listed in
+				// pkg/workloads/lister). In this container-side filter,
+				// AuthRetrying is surfaced alongside Running while other
+				// non-Running statuses (Unhealthy, Unauthenticated, etc.)
+				// remain hidden.
 				if err := f.SetWorkloadStatus(ctx, "retrying-workload", rt.WorkloadStatusStarting, ""); err != nil {
 					return err
 				}
@@ -1202,6 +1204,129 @@ func TestFileStatusManager_ListWorkloads_WithValidation(t *testing.T) {
 	isProxyValidated := proxyDown.Status == rt.WorkloadStatusUnhealthy ||
 		strings.Contains(proxyDown.StatusContext, "proxy")
 	assert.True(t, isProxyValidated, "Proxy down workload should be detected as unhealthy")
+}
+
+// TestFileStatusManager_ListWorkloads_DoesNotPoisonWorkloadStartingDuringList
+// pins the snapshot ordering inside ListWorkloads: status files must be read
+// before the runtime is queried. With the inverted order, a workload whose
+// status file flips starting → running between the two snapshots (a `thv run`
+// finishing concurrently) is seen as "file running, runtime missing", and
+// handleRuntimeMissing permanently overwrites its status file as unhealthy —
+// poisoning a healthy, freshly started workload. The mock flips the file to
+// running from inside the runtime-list call, which under the correct ordering
+// is the later of the two snapshots.
+func TestFileStatusManager_ListWorkloads_DoesNotPoisonWorkloadStartingDuringList(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	manager, mockRuntime, mockRunConfigStore := newTestFileStatusManager(t, ctrl)
+	ctx := context.Background()
+
+	mockRunConfigStore.EXPECT().Exists(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
+
+	const workloadName = "starting-workload"
+	require.NoError(t, manager.SetWorkloadStatus(ctx, workloadName, rt.WorkloadStatusStarting, "container starting"))
+
+	// Simulate the concurrent startup completing between the file snapshot and
+	// the runtime snapshot: flip the file to running and return a runtime view
+	// from before the container existed.
+	mockRuntime.EXPECT().ListWorkloads(gomock.Any()).DoAndReturn(func(callCtx context.Context) ([]rt.ContainerInfo, error) {
+		require.NoError(t, manager.SetWorkloadStatus(callCtx, workloadName, rt.WorkloadStatusRunning, ""))
+		return []rt.ContainerInfo{}, nil
+	})
+
+	workloads, err := manager.ListWorkloads(ctx, true, nil)
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	assert.Equal(t, workloadName, workloads[0].Name)
+	assert.Equal(t, rt.WorkloadStatusStarting, workloads[0].Status,
+		"a workload still starting in the file snapshot must be reported as starting, not poisoned")
+
+	// The persisted status file must still say running: ListWorkloads must not
+	// have overwritten the concurrent writer's state with unhealthy.
+	data, err := os.ReadFile(manager.getStatusFilePath(workloadName))
+	require.NoError(t, err)
+	var persisted workloadStatusFile
+	require.NoError(t, json.Unmarshal(data, &persisted))
+	assert.Equal(t, rt.WorkloadStatusRunning, persisted.Status,
+		"ListWorkloads must not overwrite the status file of a workload that finished starting mid-list")
+}
+
+// TestFileStatusManager_ListWorkloads_UnhealthyMarkIsGuarded pins the guarded
+// write in handleRuntimeMissing: by the time the merge decides to mark a
+// workload unhealthy, its snapshot is stale, and a concurrent `thv rm` may
+// have deleted the status file (an unconditional SetWorkloadStatus would
+// recreate it as a ghost) or moved it to `removing` (which must not be
+// clobbered by a stale unhealthy verdict). Both mutations are injected from
+// inside the runtime-list call, which is the later snapshot.
+func TestFileStatusManager_ListWorkloads_UnhealthyMarkIsGuarded(t *testing.T) {
+	t.Parallel()
+
+	const workloadName = "guarded-workload"
+
+	tests := []struct {
+		name            string
+		mutate          func(ctx context.Context, m *fileStatusManager)
+		wantFileExists  bool
+		wantFileStatus  rt.WorkloadStatus
+		wantFileContext string
+	}{
+		{
+			name: "file deleted mid-list is not resurrected",
+			mutate: func(ctx context.Context, m *fileStatusManager) {
+				require.NoError(t, m.DeleteWorkloadStatus(ctx, workloadName))
+			},
+			wantFileExists: false,
+		},
+		{
+			name: "status moved to removing mid-list is not clobbered",
+			mutate: func(ctx context.Context, m *fileStatusManager) {
+				require.NoError(t, m.SetWorkloadStatus(ctx, workloadName, rt.WorkloadStatusRemoving, "being removed"))
+			},
+			wantFileExists:  true,
+			wantFileStatus:  rt.WorkloadStatusRemoving,
+			wantFileContext: "being removed",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			manager, mockRuntime, mockRunConfigStore := newTestFileStatusManager(t, ctrl)
+			ctx := context.Background()
+
+			mockRunConfigStore.EXPECT().Exists(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
+
+			require.NoError(t, manager.SetWorkloadStatus(ctx, workloadName, rt.WorkloadStatusRunning, "container started"))
+
+			mockRuntime.EXPECT().ListWorkloads(gomock.Any()).DoAndReturn(func(callCtx context.Context) ([]rt.ContainerInfo, error) {
+				tt.mutate(callCtx, manager)
+				return []rt.ContainerInfo{}, nil
+			})
+
+			_, err := manager.ListWorkloads(ctx, true, nil)
+			require.NoError(t, err)
+
+			data, err := os.ReadFile(manager.getStatusFilePath(workloadName))
+			if !tt.wantFileExists {
+				require.True(t, os.IsNotExist(err),
+					"status file deleted by a concurrent rm must not be recreated by ListWorkloads")
+				return
+			}
+			require.NoError(t, err)
+			var persisted workloadStatusFile
+			require.NoError(t, json.Unmarshal(data, &persisted))
+			assert.Equal(t, tt.wantFileStatus, persisted.Status,
+				"a status written after the merge's observation must not be clobbered")
+			assert.Equal(t, tt.wantFileContext, persisted.StatusContext)
+		})
+	}
 }
 
 func TestFileStatusManager_GetWorkload_vs_ListWorkloads_Consistency(t *testing.T) {
@@ -1787,6 +1912,28 @@ func TestFileStatusManager_ResetWorkloadPIDIfMatch_NonExistentWorkload(t *testin
 	require.NoFileExists(t, statusFile)
 }
 
+func TestFileStatusManager_PIDCreateTimePersistence(t *testing.T) {
+	t.Parallel()
+	tempDir := t.TempDir()
+	manager := &fileStatusManager{baseDir: tempDir}
+	ctx := context.Background()
+
+	require.NoError(t, manager.SetWorkloadStatus(ctx, "ct-workload", rt.WorkloadStatusRunning, ""))
+	selfPID := os.Getpid()
+	require.NoError(t, manager.SetWorkloadPID(ctx, "ct-workload", selfPID))
+
+	pid, ct, err := manager.GetWorkloadPIDWithCreateTime(ctx, "ct-workload")
+	require.NoError(t, err)
+	assert.Equal(t, selfPID, pid)
+	assert.Greater(t, ct, int64(0))
+
+	require.NoError(t, manager.ResetWorkloadPIDIfMatch(ctx, "ct-workload", selfPID))
+	pid, ct, err = manager.GetWorkloadPIDWithCreateTime(ctx, "ct-workload")
+	require.NoError(t, err)
+	assert.Equal(t, 0, pid)
+	assert.Equal(t, int64(0), ct)
+}
+
 // TestFileStatusManager_GetWorkload_PIDMigration tests PID migration from legacy PID files to status files
 func TestFileStatusManager_GetWorkload_PIDMigration(t *testing.T) {
 	t.Parallel()
@@ -2258,4 +2405,223 @@ func TestJSONRecovery_MultipleExtraClosingBraces(t *testing.T) {
 	assert.NotNil(t, statusFile)
 	assert.Equal(t, rt.WorkloadStatusRunning, statusFile.Status)
 	assert.Equal(t, 12345, statusFile.ProcessID)
+}
+
+type typedTestRuntime struct {
+	rt.Runtime
+	rtType rt.Type
+}
+
+func (r typedTestRuntime) RuntimeType() rt.Type {
+	return r.rtType
+}
+
+func TestFileStatusManager_RuntimeMismatchPreservesHealthyStatus(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	manager, mockRuntime, mockRunConfigStore := newTestFileStatusManager(t, ctrl)
+	manager.runtime = typedTestRuntime{Runtime: mockRuntime, rtType: rt.TypeDocker}
+
+	ctx := context.Background()
+	require.NoError(t, manager.SetWorkloadStatus(ctx, "apple-app", rt.WorkloadStatusRunning, ""))
+
+	// RunConfig records that apple-app is owned by the apple runtime.
+	appleConfigJSON := `{"name":"apple-app","container_runtime":"apple"}`
+	mockRunConfigStore.EXPECT().Exists(gomock.Any(), "apple-app").Return(true, nil).AnyTimes()
+	mockRunConfigStore.EXPECT().GetReader(gomock.Any(), "apple-app").DoAndReturn(
+		func(_ context.Context, _ string) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(appleConfigJSON)), nil
+		},
+	).AnyTimes()
+
+	// Active Docker runtime lists no containers.
+	mockRuntime.EXPECT().ListWorkloads(gomock.Any()).Return([]rt.ContainerInfo{}, nil)
+
+	workloads, err := manager.ListWorkloads(ctx, true, nil)
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	assert.Equal(t, rt.WorkloadStatusRunning, workloads[0].Status,
+		"Apple workload must not be marked unhealthy when Docker becomes active")
+	assert.Contains(t, workloads[0].StatusContext, "apple")
+
+	// Status file on disk must also remain running (not overwritten as unhealthy).
+	statusFile, err := manager.readStatusFile(manager.getStatusFilePath("apple-app"))
+	require.NoError(t, err)
+	assert.Equal(t, rt.WorkloadStatusRunning, statusFile.Status)
+
+	// GetWorkload should also preserve running without querying Docker for apple-app.
+	got, err := manager.GetWorkload(ctx, "apple-app")
+	require.NoError(t, err)
+	assert.Equal(t, rt.WorkloadStatusRunning, got.Status)
+}
+
+func TestFileStatusManager_RuntimeMismatchIgnoresSameNameContainer(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	manager, mockRuntime, mockRunConfigStore := newTestFileStatusManager(t, ctrl)
+	manager.runtime = typedTestRuntime{Runtime: mockRuntime, rtType: rt.TypeApple}
+
+	ctx := context.Background()
+	require.NoError(t, manager.SetWorkloadStatus(ctx, "shared-app", rt.WorkloadStatusRunning, ""))
+
+	// Saved workload is owned by docker.
+	dockerConfigJSON := `{"name":"shared-app","container_runtime":"docker"}`
+	mockRunConfigStore.EXPECT().Exists(gomock.Any(), "shared-app").Return(true, nil).AnyTimes()
+	mockRunConfigStore.EXPECT().GetReader(gomock.Any(), "shared-app").DoAndReturn(
+		func(_ context.Context, _ string) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(dockerConfigJSON)), nil
+		},
+	).AnyTimes()
+
+	// Active Apple runtime has a stopped container sharing the same name.
+	mockRuntime.EXPECT().ListWorkloads(gomock.Any()).Return([]rt.ContainerInfo{
+		{
+			Name:  "shared-app",
+			Image: "apple-other:latest",
+			State: rt.WorkloadStatusStopped,
+			Labels: map[string]string{
+				"toolhive":          "true",
+				"toolhive-basename": "shared-app",
+			},
+		},
+	}, nil)
+
+	workloads, err := manager.ListWorkloads(ctx, true, nil)
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	assert.Equal(t, rt.WorkloadStatusRunning, workloads[0].Status,
+		"same-name stopped Apple container must not mark saved Docker workload unhealthy")
+	assert.NotEqual(t, "apple-other:latest", workloads[0].Package,
+		"list must not expose the wrong runtime container's image for the saved workload")
+	assert.Contains(t, workloads[0].StatusContext, "docker")
+
+	// Status file on disk must stay running.
+	statusFile, err := manager.readStatusFile(manager.getStatusFilePath("shared-app"))
+	require.NoError(t, err)
+	assert.Equal(t, rt.WorkloadStatusRunning, statusFile.Status)
+}
+
+func TestFileStatusManager_RuntimeMismatchPreservesGroupMembership(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	manager, mockRuntime, mockRunConfigStore := newTestFileStatusManager(t, ctrl)
+	manager.runtime = typedTestRuntime{Runtime: mockRuntime, rtType: rt.TypeApple}
+
+	ctx := context.Background()
+	require.NoError(t, manager.SetWorkloadStatus(ctx, "docker-team-app", rt.WorkloadStatusStopped, ""))
+
+	dockerConfigJSON := `{"name":"docker-team-app","container_runtime":"docker","group":"team","image":"ghcr.io/example/mcp:latest","port":8081,"transport":"streamable-http"}`
+	mockRunConfigStore.EXPECT().Exists(gomock.Any(), "docker-team-app").Return(true, nil).AnyTimes()
+	mockRunConfigStore.EXPECT().GetReader(gomock.Any(), "docker-team-app").DoAndReturn(
+		func(_ context.Context, _ string) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(dockerConfigJSON)), nil
+		},
+	).AnyTimes()
+
+	mockRuntime.EXPECT().ListWorkloads(gomock.Any()).Return([]rt.ContainerInfo{}, nil)
+
+	list, err := manager.ListWorkloads(ctx, true, nil)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	assert.Equal(t, "team", list[0].Group, "foreign-runtime workload must preserve group membership for group filtering and deletion")
+	assert.Equal(t, "ghcr.io/example/mcp:latest", list[0].Package)
+	assert.Equal(t, 8081, list[0].Port)
+	assert.Equal(t, "http://127.0.0.1:8081/mcp", list[0].URL, "foreign-runtime workload must reconstruct proxy URL")
+	assert.Contains(t, list[0].StatusContext, "docker")
+
+	got, err := manager.GetWorkload(ctx, "docker-team-app")
+	require.NoError(t, err)
+	assert.Equal(t, "team", got.Group)
+	assert.Equal(t, "http://127.0.0.1:8081/mcp", got.URL)
+	assert.Contains(t, got.StatusContext, "docker")
+}
+
+func TestFileStatusManager_RuntimeMismatchToleratesMalformedDisplayMetadata(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	manager, mockRuntime, mockRunConfigStore := newTestFileStatusManager(t, ctrl)
+	manager.runtime = typedTestRuntime{Runtime: mockRuntime, rtType: rt.TypeApple}
+
+	ctx := context.Background()
+	require.NoError(t, manager.SetWorkloadStatus(ctx, "docker-malformed", rt.WorkloadStatusRunning, ""))
+
+	// Non-string label value must not disable runtime ownership detection,
+	// group preservation, or URL reconstruction.
+	malformedJSON := `{"name":"docker-malformed","container_runtime":"docker","group":"team","image":"ghcr.io/example/mcp:latest","port":8082,"host":"192.168.64.1","transport":"streamable-http","container_labels":{"flag":true,"env":"prod"}}`
+	mockRunConfigStore.EXPECT().Exists(gomock.Any(), "docker-malformed").Return(true, nil).AnyTimes()
+	mockRunConfigStore.EXPECT().GetReader(gomock.Any(), "docker-malformed").DoAndReturn(
+		func(_ context.Context, _ string) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(malformedJSON)), nil
+		},
+	).AnyTimes()
+
+	mockRuntime.EXPECT().ListWorkloads(gomock.Any()).Return([]rt.ContainerInfo{}, nil)
+
+	list, err := manager.ListWorkloads(ctx, true, nil)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	assert.Equal(t, rt.WorkloadStatusRunning, list[0].Status, "malformed label must not mark foreign-runtime workload unhealthy")
+	assert.Equal(t, "team", list[0].Group)
+	assert.Equal(t, "http://192.168.64.1:8082/mcp", list[0].URL)
+	assert.Equal(t, "prod", list[0].Labels["env"])
+	assert.Contains(t, list[0].StatusContext, "docker")
+}
+
+func TestFileStatusManager_LegacyEmptyContainerRuntimeTreatedAsDockerUnderApple(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	manager, mockRuntime, mockRunConfigStore := newTestFileStatusManager(t, ctrl)
+	manager.runtime = typedTestRuntime{Runtime: mockRuntime, rtType: rt.TypeApple}
+
+	ctx := context.Background()
+	require.NoError(t, manager.SetWorkloadStatus(ctx, "legacy-docker-app", rt.WorkloadStatusRunning, ""))
+
+	legacyJSON := `{"name":"legacy-docker-app","group":"default","image":"ghcr.io/example/mcp:latest","port":8083,"transport":"streamable-http"}`
+	mockRunConfigStore.EXPECT().Exists(gomock.Any(), "legacy-docker-app").Return(true, nil).AnyTimes()
+	mockRunConfigStore.EXPECT().GetReader(gomock.Any(), "legacy-docker-app").DoAndReturn(
+		func(_ context.Context, _ string) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(legacyJSON)), nil
+		},
+	).AnyTimes()
+	mockRuntime.EXPECT().ListWorkloads(gomock.Any()).Return([]rt.ContainerInfo{}, nil)
+
+	list, err := manager.ListWorkloads(ctx, true, nil)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	assert.Equal(t, rt.WorkloadStatusRunning, list[0].Status, "legacy Docker workload must not be marked unhealthy under Apple runtime")
+	assert.Contains(t, list[0].StatusContext, "docker")
+}
+
+func TestFileStatusManager_SetWorkloadStatusWithPIDAndSnapshot(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	manager, _, _ := newTestFileStatusManager(t, ctrl)
+	ctx := context.Background()
+
+	// Missing status file reports exists=false.
+	snap, exists, err := manager.GetWorkloadStatusSnapshot(ctx, "atomic-app")
+	require.NoError(t, err)
+	assert.False(t, exists)
+	assert.Zero(t, snap.ProcessID)
+
+	// Seed a crashed status with an old dead PID, then atomically transition
+	// to starting with the current process PID.
+	require.NoError(t, manager.SetWorkloadStatus(ctx, "atomic-app", rt.WorkloadStatusError, "crashed"))
+	require.NoError(t, manager.SetWorkloadPID(ctx, "atomic-app", 999999999))
+
+	selfPID := os.Getpid()
+	require.NoError(t, manager.SetWorkloadStatusWithPID(ctx, "atomic-app", rt.WorkloadStatusStarting, "", selfPID))
+
+	snap, exists, err = manager.GetWorkloadStatusSnapshot(ctx, "atomic-app")
+	require.NoError(t, err)
+	assert.True(t, exists)
+	assert.Equal(t, rt.WorkloadStatusStarting, snap.Status)
+	assert.Equal(t, selfPID, snap.ProcessID)
+	assert.Greater(t, snap.ProcessCreateTime, int64(0))
 }

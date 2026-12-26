@@ -13,6 +13,7 @@ import (
 	"fmt"
 
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
 
 // BackendDiscoverer discovers backend MCP server workloads.
@@ -38,10 +39,15 @@ type BackendDiscoverer interface {
 type Aggregator interface {
 	// QueryCapabilities queries a backend for its MCP capabilities.
 	// Returns the raw capabilities (tools, resources, prompts) from the backend.
+	// A backend that is pending (the caller has not connected the upstream
+	// provider it needs) returns capabilities with only Pending set and a nil
+	// error.
 	QueryCapabilities(ctx context.Context, backend vmcp.Backend) (*BackendCapabilities, error)
 
 	// QueryAllCapabilities queries all backends for their capabilities in parallel.
 	// Handles backend failures gracefully (logs and continues with remaining backends).
+	// A pending backend counts as having answered. When no backend's capabilities
+	// could be queried, it returns an error wrapping ErrNoBackendCapabilities.
 	QueryAllCapabilities(ctx context.Context, backends []vmcp.Backend) (map[string]*BackendCapabilities, error)
 
 	// ResolveConflicts applies conflict resolution strategy to handle
@@ -60,6 +66,8 @@ type Aggregator interface {
 	// 1. Query all backends
 	// 2. Resolve conflicts
 	// 3. Merge into final view
+	// A pending backend counts as having answered. When no backend's capabilities
+	// could be queried, it returns an error wrapping ErrNoBackendCapabilities.
 	AggregateCapabilities(ctx context.Context, backends []vmcp.Backend) (*AggregatedCapabilities, error)
 }
 
@@ -74,6 +82,9 @@ type BackendCapabilities struct {
 	// Resources are the resources exposed by this backend.
 	Resources []vmcp.Resource
 
+	// ResourceTemplates are the resource templates exposed by this backend.
+	ResourceTemplates []vmcp.ResourceTemplate
+
 	// Prompts are the prompts exposed by this backend.
 	Prompts []vmcp.Prompt
 
@@ -82,26 +93,63 @@ type BackendCapabilities struct {
 
 	// SupportsSampling indicates if the backend supports MCP sampling.
 	SupportsSampling bool
+
+	// UnavailableLists names the list methods whose listing failed
+	// transiently; see vmcp.CapabilityList.UnavailableLists.
+	UnavailableLists []string
+
+	// Pending is non-nil when this backend answered with no capabilities
+	// because the caller has not yet connected the upstream provider it needs.
+	// It is nil otherwise.
+	Pending *authtypes.DelegatedAuthRequiredError
 }
 
 // ResolvedCapabilities contains capabilities after conflict resolution.
-// Tool names are now unique (after prefixing, priority, or manual resolution).
+// Every capability identity (tool name, resource URI, resource template
+// string, prompt name) is unique within its list.
 type ResolvedCapabilities struct {
 	// Tools are the conflict-resolved tools.
 	// Map key is the resolved tool name, value contains original name and backend.
 	Tools map[string]*ResolvedTool
 
-	// Resources are passed through (conflicts rare, namespaced by URI).
+	// Resources are de-duplicated by URI: a URI advertised by multiple backends
+	// appears once, from the backend earliest in sorted-backend-ID order. URIs
+	// are locators the client passes back verbatim, so they are never rewritten.
+	// See resolveResourceConflicts.
 	Resources []vmcp.Resource
 
-	// Prompts are passed through (conflicts rare, namespaced by name).
-	Prompts []vmcp.Prompt
+	// ResourceTemplates are de-duplicated by URI template string, with the same
+	// locator-identity policy as Resources. See resolveResourceTemplateConflicts.
+	ResourceTemplates []vmcp.ResourceTemplate
+
+	// Prompts are conflict-resolved by name: by default every prompt is
+	// renamed to its backend-prefixed form; under the priority strategy,
+	// backends listed in priorityOrder keep their bare names. Either way the
+	// advertised name is a pure function of the aggregation config and
+	// (backendID, name) — it never shifts with group membership. See
+	// resolvePromptConflicts.
+	Prompts []ResolvedPrompt
 
 	// SupportsLogging is true if any backend supports logging.
 	SupportsLogging bool
 
 	// SupportsSampling is true if any backend supports sampling.
 	SupportsSampling bool
+
+	// SignInNames maps each reserved backend ID to its sign-in tool name.
+	// A nil map means sign-in tools are off (WithSignInTools not set); the core
+	// relies on that. It is carried onto AggregatedCapabilities by
+	// MergeCapabilities.
+	SignInNames map[string]string
+
+	// Pending maps a backend ID to the authorization it needs, for each queried
+	// backend that answered with no capabilities because the caller has not
+	// connected the upstream provider. It is for consumers that need to know
+	// which backends are waiting for the user to connect a provider. It is
+	// filled before admission, so a consumer must filter it by admission before
+	// exposing it to a caller. It is nil when no backend is pending and is
+	// carried onto AggregatedCapabilities by MergeCapabilities.
+	Pending map[string]*authtypes.DelegatedAuthRequiredError
 }
 
 // ResolvedTool represents a tool after conflict resolution.
@@ -111,6 +159,9 @@ type ResolvedTool struct {
 
 	// OriginalName is the tool's name in the backend.
 	OriginalName string
+
+	// Title is an optional human-readable display name for the tool.
+	Title string
 
 	// Description is the tool description (may be overridden).
 	Description string
@@ -129,6 +180,24 @@ type ResolvedTool struct {
 
 	// ConflictResolutionApplied indicates which strategy was used.
 	ConflictResolutionApplied vmcp.ConflictResolutionStrategy
+
+	// SignIn is carried to vmcp.Tool.SignIn. Set only by vMCP itself, never
+	// from backend data.
+	SignIn *vmcp.SignInMarker
+}
+
+// ResolvedPrompt represents a prompt after conflict resolution. The embedded
+// Prompt is the advertised form: Name holds the resolved (client-visible)
+// name. OriginalName is the name the backend itself uses; prompts/get and
+// completion requests are translated back to it via
+// BackendTarget.GetBackendCapabilityName, exactly like renamed tools.
+type ResolvedPrompt struct {
+	vmcp.Prompt
+
+	// OriginalName is the prompt's name in the backend (equal to Name only
+	// for priority-listed backends; otherwise Name is the backend-prefixed
+	// form).
+	OriginalName string
 }
 
 // AggregatedCapabilities is the final unified view of all backend capabilities.
@@ -145,6 +214,9 @@ type AggregatedCapabilities struct {
 	// Resources are the aggregated resources.
 	Resources []vmcp.Resource
 
+	// ResourceTemplates are the aggregated resource templates.
+	ResourceTemplates []vmcp.ResourceTemplate
+
 	// Prompts are the aggregated prompts.
 	Prompts []vmcp.Prompt
 
@@ -159,6 +231,34 @@ type AggregatedCapabilities struct {
 
 	// Metadata contains aggregation statistics and info.
 	Metadata *AggregationMetadata
+
+	// UnavailableLists maps a backend ID to the list methods (such as
+	// "prompts/list") whose listing failed transiently on that backend, so the
+	// backend's items of that kind are missing from this view although the
+	// backend was aggregated. It is set by AggregateCapabilities; a backend
+	// with every list available, or that failed discovery, has no entry, and
+	// an Aggregator that does not report it leaves it nil.
+	UnavailableLists map[string][]string
+
+	// Pending maps a backend ID to the authorization it needs. A backend
+	// listed here answered with no capabilities because the caller has not
+	// connected the upstream provider, so it contributes nothing to this view.
+	// It is for consumers that need to know which backends are waiting for the
+	// user to connect a provider. It is filled before admission, so a consumer
+	// must filter it by admission before exposing it to a caller. A pending
+	// backend is never in UnavailableLists. When sign-in tools are on
+	// (SignInNames non-nil), a view with a non-empty Pending describes one
+	// caller at one moment and must not be cached. It is nil when no backend
+	// is pending.
+	Pending map[string]*authtypes.DelegatedAuthRequiredError
+
+	// SignInNames maps the ID of every backend in the view, pending or not, to
+	// the name of its sign-in tool, except that a name several backends share
+	// is recorded for its owner only (see WithSignInTools). A backend that
+	// failed discovery is in it but not in Pending. Those names are reserved:
+	// no backend tool is advertised under one. A nil map means sign-in tools are off
+	// (WithSignInTools not set); the core relies on that.
+	SignInNames map[string]string
 }
 
 // AggregationMetadata contains information about the aggregation process.
@@ -171,6 +271,9 @@ type AggregationMetadata struct {
 
 	// ResourceCount is the total number of resources.
 	ResourceCount int
+
+	// ResourceTemplateCount is the total number of resource templates.
+	ResourceTemplateCount int
 
 	// PromptCount is the total number of prompts.
 	PromptCount int
@@ -199,10 +302,35 @@ type ToolOverride interface {
 	ApplyOverrides(ctx context.Context, tools []vmcp.Tool) ([]vmcp.Tool, error)
 }
 
+// CacheInvalidator is optionally implemented by an Aggregator that memoizes
+// AggregateCapabilities results (see cachingAggregator). It lets a caller force
+// a re-sweep of all cached entries after learning, out of band, that backend
+// capabilities changed — e.g. a persistent backend connection observing
+// notifications/tools/list_changed (#5748) — rather than waiting out the TTL.
+//
+// InvalidateAll purges the ENTIRE cache (every identity's entry), not just the
+// backend that changed: the cache has no per-backend index, and coarse
+// invalidation briefly de-optimizes other identities' cached views rather than
+// leaving any identity looking at stale capabilities. Callers that type-assert
+// an Aggregator to this interface must handle the case where it is not
+// implemented (a non-caching or differently-implemented Aggregator) — see
+// core.coreVMCP.InvalidateCapabilityCache for the WARN-log fallback.
+type CacheInvalidator interface {
+	// InvalidateAll purges every cached AggregateCapabilities entry so the next
+	// call for any identity re-sweeps the backends.
+	InvalidateAll()
+}
+
 // Common aggregation errors.
 var (
 	// ErrNoBackendsFound indicates no backends were discovered.
 	ErrNoBackendsFound = fmt.Errorf("no backends found in group")
+
+	// ErrNoBackendCapabilities indicates that no backend's capabilities could
+	// be queried: every backend aggregated failed discovery. A backend that is
+	// pending (needs the caller to connect an upstream provider) counts as
+	// having answered, so a set of only pending backends does not return it.
+	ErrNoBackendCapabilities = fmt.Errorf("no backends returned capabilities")
 
 	// ErrBackendQueryFailed indicates a backend query failed.
 	ErrBackendQueryFailed = fmt.Errorf("failed to query backend capabilities")

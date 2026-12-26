@@ -3,7 +3,9 @@ project_name: toolhive
 version: 2
 # This section defines the build matrix.
 builds:
-  - env:
+  # id is referenced by notarize.macos.ids below; matches the previous default.
+  - id: toolhive
+    env:
       - GO111MODULE=on
       - CGO_ENABLED=0
     flags:
@@ -24,6 +26,40 @@ builds:
       - arm64
     main: ./cmd/thv
     binary: thv
+# Developer ID signature for the macOS binaries. Go's linker emits only an
+# ad-hoc one, which carries no Team ID to allowlist. Signing  goes through
+# GoReleaser's embedded quill, so no macOS runner is needed.
+#
+# Notarization is opt-in on the App Store Connect API key secrets: GoReleaser
+# signs and skips notarizing when any of the three `notarize` values is empty,
+# so a repo without them keeps shipping sign-only binaries. envOrDefault on the
+# optional values keeps sign-only working outside Actions, where unset secrets
+# are not exported as empty variables. With the API key, the release waits for
+# Apple's verdict. A rejected or invalid binary fails the release, and so does
+# a verdict that has not arrived within `timeout`: quill returns an error on
+# timeout, which GoReleaser treats as fatal. Apple keeps working on the
+# submission, so re-running the release is safe. The two darwin binaries
+# (amd64 and arm64) are notarized one at a time, so the worst case is 2 x 15m.
+# A bare Mach-O cannot have a ticket stapled, so Gatekeeper fetches it online
+# on first launch.
+notarize:
+  macos:
+    # A flag rather than `isEnvSet "APPLE_CERTIFICATE"`, because an absent GitHub
+    # secret still sets the variable, to the empty string. Unset means ad-hoc
+    # binaries, not a failed release.
+    - enabled: '{{ envOrDefault "MACOS_SIGN_ENABLED" "false" }}'
+      ids:
+        - toolhive
+      sign:
+        certificate: "{{ .Env.APPLE_CERTIFICATE }}"
+        password: '{{ envOrDefault "APPLE_CERTIFICATE_PASSWORD" "" }}'
+      notarize:
+        issuer_id: '{{ envOrDefault "APPLE_ISSUER_ID" "" }}'
+        key_id: '{{ envOrDefault "APPLE_KEY_ID" "" }}'
+        # Base64 of the .p8 file, the same format toolhive-studio stores.
+        key: '{{ envOrDefault "APPLE_API_KEY" "" }}'
+        wait: true
+        timeout: 15m
 # This section defines the release format.
 archives:
   - formats: [ 'tar.gz' ]
@@ -61,6 +97,17 @@ winget:
      owner: stacklok
      name: winget-pkgs
      branch: "thv-{{.Version}}"
+     # WINGET_GITHUB_TOKEN must be a *classic* PAT with full `repo` scope, NOT a
+     # GitHub App installation token or a fine-grained PAT. This publisher pushes
+     # the branch above to the stacklok/winget-pkgs fork and then opens the
+     # pull_request below into microsoft/winget-pkgs — a cross-account,
+     # fork-to-upstream PR. Only a classic PAT can create that PR: App tokens and
+     # fine-grained PATs are scoped to a single account and cannot open a PR on a
+     # repo they aren't installed on (403 "Resource not accessible by
+     # integration"). This is why winget can't reuse the App-token pattern that
+     # the homebrew/tap uses in .github/workflows/releaser.yml. A 401 "Bad
+     # credentials" at release time means the PAT expired or was revoked — rotate
+     # the secret and re-run the job. See the env comment in releaser.yml.
      token: "{{ .Env.WINGET_GITHUB_TOKEN }}"
      pull_request:
        enabled: true
@@ -70,11 +117,11 @@ winget:
          name: winget-pkgs
          branch: master
 # This section defines how to release to homebrew.
-brews:
+homebrew_casks:
   - name: thv
+    binaries: [thv]
     homepage: 'https://github.com/stacklok/toolhive'
     description: 'ToolHive (thv) is a lightweight, secure, and fast manager for MCP (Model Context Protocol) servers'
-    directory: Formula
     commit_author:
       name: stacklokbot
       email: info@stacklok.com
@@ -82,8 +129,6 @@ brews:
       owner: stacklok
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
-    test: |
-      system "#{bin}/thv --help"
 # This section defines whether we want to release the source code too.
 source:
   enabled: true
@@ -109,10 +154,15 @@ release:
     - glob: docs/server/swagger.json
     - glob: docs/operator/crd-api.md
 # This section defines how and which artifacts we want to sign for the release.
+# Uses a Sigstore signing config generated from TUF with Rekor v2 enabled
+# (COSIGN_SIGNING_CONFIG is set by .github/workflows/releaser.yml in CI and
+# required whenever signing runs; pass --skip=sign for local builds without it).
+# Verifying Rekor v2 bundles requires cosign v3.0.5+.
 signs:
   - cmd: cosign
     args:
       - "sign-blob"
+      - "--signing-config={{ .Env.COSIGN_SIGNING_CONFIG }}"
       - "--bundle=${signature}" # cosign v3+: bundles signature and certificate together
       - "${artifact}"
       - "--yes" # needed on cosign 2.0.0+

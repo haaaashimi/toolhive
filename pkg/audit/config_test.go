@@ -16,6 +16,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -199,6 +201,50 @@ func TestValidateAllValidEventTypes(t *testing.T) {
 
 	err := config.Validate()
 	assert.NoError(t, err)
+}
+
+func TestValidateOBOTokenExchangeEventType(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "obo_token_exchange", EventTypeOBOTokenExchange)
+	tests := []struct {
+		name   string
+		config *Config
+	}{
+		{name: "selected", config: &Config{EventTypes: []string{EventTypeOBOTokenExchange}}},
+		{name: "selected with others", config: &Config{EventTypes: []string{EventTypeMCPToolCall, EventTypeOBOTokenExchange}}},
+		{name: "excluded", config: &Config{ExcludeEventTypes: []string{EventTypeOBOTokenExchange}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.NoError(t, tt.config.Validate())
+		})
+	}
+}
+
+// TestValidateMCPEventsEventTypes pins that the MCP Events event types the
+// middleware writes can be selected and excluded like the other MCP types.
+func TestValidateMCPEventsEventTypes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		config *Config
+	}{
+		{name: "subscribe selected", config: &Config{EventTypes: []string{EventTypeMCPEventSubscribe}}},
+		{name: "list selected", config: &Config{EventTypes: []string{EventTypeMCPToolCall, EventTypeMCPEventsList}}},
+		{name: "subscribe excluded", config: &Config{ExcludeEventTypes: []string{EventTypeMCPEventSubscribe}}},
+		{name: "list excluded", config: &Config{ExcludeEventTypes: []string{EventTypeMCPEventsList}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.NoError(t, tt.config.Validate())
+		})
+	}
 }
 
 func TestConfigJSONSerialization(t *testing.T) {
@@ -447,6 +493,62 @@ func TestGetLogWriter_WithActualFile(t *testing.T) {
 	})
 }
 
+func TestValidateMaxDelegationDepth(t *testing.T) {
+	t.Parallel()
+
+	depth := func(d int) *int { return &d }
+
+	tests := []struct {
+		name    string
+		value   *int
+		wantErr bool
+	}{
+		{name: "nil is valid", value: nil, wantErr: false},
+		{name: "positive is valid", value: depth(5), wantErr: false},
+		{name: "zero is rejected", value: depth(0), wantErr: true},
+		{name: "negative is rejected", value: depth(-3), wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			config := &Config{MaxDelegationDepth: tt.value}
+			err := config.Validate()
+			if tt.wantErr {
+				assert.Error(t, err)
+				assert.Contains(t, err.Error(), "maxDelegationDepth must be positive")
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestMaxDelegationDepthOrDefault(t *testing.T) {
+	t.Parallel()
+
+	depth := func(d int) *int { return &d }
+
+	tests := []struct {
+		name string
+		cfg  *Config
+		want int
+	}{
+		{name: "nil receiver", cfg: nil, want: coreaudit.DefaultMaxDelegationDepth},
+		{name: "nil MaxDelegationDepth field", cfg: &Config{}, want: coreaudit.DefaultMaxDelegationDepth},
+		{name: "zero MaxDelegationDepth", cfg: &Config{MaxDelegationDepth: depth(0)}, want: coreaudit.DefaultMaxDelegationDepth},
+		{name: "negative MaxDelegationDepth", cfg: &Config{MaxDelegationDepth: depth(-3)}, want: coreaudit.DefaultMaxDelegationDepth},
+		{name: "positive MaxDelegationDepth is honored", cfg: &Config{MaxDelegationDepth: depth(5)}, want: 5},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, tt.cfg.MaxDelegationDepthOrDefault())
+		})
+	}
+}
+
 // waitForAuditLog polls the audit log file until content is available or timeout is reached.
 // This is more reliable than a fixed sleep for async log writes.
 func waitForAuditLog(t *testing.T, logFilePath string, timeout time.Duration) []byte {
@@ -590,4 +692,44 @@ func TestHTTPAuditor_WritesValidJSONToFile(t *testing.T) {
 			assert.Equal(t, "vmcp-server", logEntry["component"])
 		}
 	})
+}
+
+func TestConfig_Validate(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		config  Config
+		wantErr string
+	}{
+		{
+			name:   "auth server types in EventTypes",
+			config: Config{EventTypes: []string{EventTypeAuthServerTokenIssue, EventTypeAuthServerTokenRefresh}},
+		},
+		{
+			name:   "auth server types in ExcludeEventTypes",
+			config: Config{ExcludeEventTypes: []string{EventTypeAuthServerTokenIssue, EventTypeAuthServerTokenRefresh}},
+		},
+		{
+			name:    "unknown auth server type in EventTypes",
+			config:  Config{EventTypes: []string{EventTypeAuthServerTokenIssue, "auth_server.token.revoke"}},
+			wantErr: "unknown event type: auth_server.token.revoke",
+		},
+		{
+			name:    "unknown auth server type in ExcludeEventTypes",
+			config:  Config{ExcludeEventTypes: []string{"auth_server.token.revoke"}},
+			wantErr: "unknown exclude event type: auth_server.token.revoke",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := tt.config.Validate()
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }

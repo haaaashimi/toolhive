@@ -6,6 +6,7 @@ package aggregator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,6 +14,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
 	"github.com/stacklok/toolhive/pkg/vmcp/mocks"
 )
@@ -146,7 +148,7 @@ func TestDefaultAggregator_QueryAllCapabilities(t *testing.T) {
 		agg := NewDefaultAggregator(mockClient, nil, nil, nil)
 		result, err := agg.QueryAllCapabilities(context.Background(), backends)
 
-		require.Error(t, err)
+		require.ErrorIs(t, err, ErrNoBackendCapabilities)
 		assert.Nil(t, result)
 		assert.Contains(t, err.Error(), "no backends returned capabilities")
 	})
@@ -175,19 +177,22 @@ func TestDefaultAggregator_ResolveConflicts(t *testing.T) {
 		}
 
 		agg := NewDefaultAggregator(nil, nil, nil, nil)
-		resolved, err := agg.ResolveConflicts(context.Background(), capabilities)
 
-		require.NoError(t, err)
-		assert.NotNil(t, resolved)
-		// In Phase 1, we just collect tools - conflict is detected but first one wins
-		assert.Contains(t, resolved.Tools, "tool1")
-		assert.Contains(t, resolved.Tools, "tool2")
-		assert.Contains(t, resolved.Tools, "shared_tool")
-		// Shared tool should have one backend (whichever was encountered first in map iteration)
-		// Map iteration order is non-deterministic, so accept either backend
-		sharedToolBackend := resolved.Tools["shared_tool"].BackendID
-		assert.True(t, sharedToolBackend == "backend1" || sharedToolBackend == "backend2",
-			"shared_tool should belong to either backend1 or backend2, got: %s", sharedToolBackend)
+		// Repeat: map iteration order is re-randomized per call, and the
+		// fallback winner must not depend on it.
+		for range 5 {
+			resolved, err := agg.ResolveConflicts(context.Background(), capabilities)
+
+			require.NoError(t, err)
+			assert.NotNil(t, resolved)
+			// The no-resolver fallback keeps the first tool per name in sorted
+			// backend order, so the conflict winner is deterministic.
+			assert.Contains(t, resolved.Tools, "tool1")
+			assert.Contains(t, resolved.Tools, "tool2")
+			assert.Contains(t, resolved.Tools, "shared_tool")
+			assert.Equal(t, "backend1", resolved.Tools["shared_tool"].BackendID,
+				"fallback must keep the first backend in sorted-ID order")
+		}
 	})
 
 	t.Run("no conflicts", func(t *testing.T) {
@@ -240,8 +245,8 @@ func TestDefaultAggregator_MergeCapabilities(t *testing.T) {
 			Resources: []vmcp.Resource{
 				{URI: "test://resource1", BackendID: "backend1"},
 			},
-			Prompts: []vmcp.Prompt{
-				{Name: "prompt1", BackendID: "backend1"},
+			Prompts: []ResolvedPrompt{
+				{Prompt: vmcp.Prompt{Name: "prompt1", BackendID: "backend1"}, OriginalName: "prompt1"},
 			},
 			SupportsLogging:  true,
 			SupportsSampling: false,
@@ -303,6 +308,79 @@ func TestDefaultAggregator_MergeCapabilities(t *testing.T) {
 		assert.Equal(t, 2, aggregated.Metadata.ToolCount)
 		assert.Equal(t, 1, aggregated.Metadata.ResourceCount)
 		assert.Equal(t, 1, aggregated.Metadata.PromptCount)
+	})
+
+	t.Run("merge threads resource templates through and populates the routing table", func(t *testing.T) {
+		t.Parallel()
+		resolved := &ResolvedCapabilities{
+			Tools: map[string]*ResolvedTool{},
+			ResourceTemplates: []vmcp.ResourceTemplate{
+				{URITemplate: "file:///logs/{date}.txt", Name: "Daily log", MimeType: "text/plain", BackendID: "backend1"},
+			},
+		}
+
+		backends := []vmcp.Backend{
+			{
+				ID:            "backend1",
+				Name:          "Backend 1",
+				BaseURL:       "http://backend1:8080",
+				TransportType: "streamable-http",
+				HealthStatus:  vmcp.BackendHealthy,
+			},
+		}
+		registry := vmcp.NewImmutableRegistry(backends)
+
+		agg := NewDefaultAggregator(nil, nil, nil, nil)
+		aggregated, err := agg.MergeCapabilities(context.Background(), resolved, registry)
+		require.NoError(t, err)
+
+		// Pass-through: the aggregated view carries the templates unchanged.
+		require.Len(t, aggregated.ResourceTemplates, 1)
+		assert.Equal(t, "file:///logs/{date}.txt", aggregated.ResourceTemplates[0].URITemplate)
+		assert.Equal(t, "backend1", aggregated.ResourceTemplates[0].BackendID)
+		assert.Equal(t, 1, aggregated.Metadata.ResourceTemplateCount)
+
+		// Routing table is keyed by URI template and carries full backend info.
+		require.Contains(t, aggregated.RoutingTable.ResourceTemplates, "file:///logs/{date}.txt")
+		target := aggregated.RoutingTable.ResourceTemplates["file:///logs/{date}.txt"]
+		require.NotNil(t, target)
+		assert.Equal(t, "backend1", target.WorkloadID)
+		assert.Equal(t, "http://backend1:8080", target.BaseURL)
+		// OriginalCapabilityName must be EMPTY so a resources/read routed via this
+		// template forwards the client's CONCRETE, already-expanded URI to the
+		// backend verbatim (the backend does its own expansion). If it were set to
+		// the template, GetBackendCapabilityName would replace the concrete URI with
+		// the unexpanded template and the backend would return unsubstituted content
+		// (conformance: "Parameter substitution not reflected in content").
+		assert.Empty(t, target.OriginalCapabilityName)
+		assert.Equal(t, "file:///logs/2025-01-01.txt",
+			target.GetBackendCapabilityName("file:///logs/2025-01-01.txt"),
+			"a concrete expanded URI must pass through to the backend unchanged")
+	})
+
+	t.Run("registry miss still translates a renamed prompt", func(t *testing.T) {
+		t.Parallel()
+		// The minimal-target fallback (backend absent from the registry) must
+		// carry the backend's OWN prompt name, not the advertised one —
+		// otherwise prompts/get on the renamed prompt forwards a name the
+		// backend does not know.
+		resolved := &ResolvedCapabilities{
+			Tools: map[string]*ResolvedTool{},
+			Prompts: []ResolvedPrompt{
+				{Prompt: vmcp.Prompt{Name: "b1_review", BackendID: "b1"}, OriginalName: "review"},
+			},
+		}
+		registry := vmcp.NewImmutableRegistry(nil)
+
+		agg := NewDefaultAggregator(nil, nil, nil, nil)
+		aggregated, err := agg.MergeCapabilities(context.Background(), resolved, registry)
+		require.NoError(t, err)
+
+		target := aggregated.RoutingTable.Prompts["b1_review"]
+		require.NotNil(t, target)
+		assert.Equal(t, "b1", target.WorkloadID)
+		assert.Equal(t, "review", target.GetBackendCapabilityName("b1_review"),
+			"prompts/get on the advertised name must forward the backend's own name")
 	})
 }
 
@@ -387,6 +465,30 @@ func TestDefaultAggregator_AggregateCapabilities(t *testing.T) {
 		assert.Equal(t, 2, result.Metadata.BackendCount)
 		assert.Equal(t, 2, result.Metadata.ToolCount)
 		assert.Equal(t, 1, result.Metadata.ResourceCount)
+		assert.Nil(t, result.UnavailableLists, "no backend reported an unavailable list")
+	})
+
+	t.Run("reports each backend's unavailable lists", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		mockClient := mocks.NewMockBackendClient(ctrl)
+		backends := []vmcp.Backend{newTestBackend("backend1"), newTestBackend("backend2")}
+		mockClient.EXPECT().ListCapabilities(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, target *vmcp.BackendTarget) (*vmcp.CapabilityList, error) {
+				caps := newTestCapabilityList(withTools(newTestTool("tool-"+target.WorkloadID, target.WorkloadID)))
+				if target.WorkloadID == "backend1" {
+					caps.UnavailableLists = []string{"prompts/list"}
+				}
+				return caps, nil
+			}).Times(2)
+
+		agg := NewDefaultAggregator(mockClient, nil, nil, nil)
+		result, err := agg.AggregateCapabilities(context.Background(), backends)
+
+		require.NoError(t, err)
+		assert.Equal(t, map[string][]string{"backend1": {"prompts/list"}}, result.UnavailableLists)
 	})
 }
 
@@ -806,5 +908,279 @@ func TestDefaultAggregator_FilterPreservesRoutingTableForCompositeTools(t *testi
 
 		// ALL tools should still be in routing table
 		assert.Len(t, result.RoutingTable.Tools, 2)
+	})
+}
+
+// TestDefaultAggregator_DefaultToolVisibilityDenyMixedBackends covers the motivating
+// scenario for defaultToolVisibility (issue #6073): a group holding both a listed and
+// an unlisted backend. Under "deny" the listed backend's tools are advertised and
+// the unlisted backend contributes nothing — so adding a workload to the group no
+// longer exposes it by default. Both backends' tools stay routable, keeping
+// composite tools working over hidden ones.
+func TestDefaultAggregator_DefaultToolVisibilityDenyMixedBackends(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	backends, capsByID := twoBackendCaps()
+	mockClient := mocks.NewMockBackendClient(ctrl)
+	expectListCapabilities(mockClient, capsByID)
+
+	// backend1 is listed (opted in); backend2 is not mentioned at all.
+	aggCfg := &config.AggregationConfig{
+		DefaultToolVisibility: config.DefaultToolVisibilityDeny,
+		Tools:                 []*config.WorkloadToolConfig{{Workload: "backend1"}},
+	}
+
+	agg := NewDefaultAggregator(mockClient, NewPrefixConflictResolver("{workload}_"), aggCfg, nil)
+	result, err := agg.AggregateCapabilities(context.Background(), backends)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+
+	advertised := make([]string, 0, len(result.Tools))
+	for _, tool := range result.Tools {
+		advertised = append(advertised, tool.Name)
+	}
+	assert.ElementsMatch(t, []string{"backend1_fetch", "backend1_tool_a"}, advertised,
+		"only the listed backend's tools may be advertised under deny")
+	for _, tool := range result.Tools {
+		assert.Equalf(t, "backend1", tool.BackendID,
+			"no unlisted backend's tool may be advertised, but %q was", tool.Name)
+	}
+
+	// Advertising-only: the unlisted backend stays fully routable so composite
+	// tools can still reach it.
+	require.NotNil(t, result.RoutingTable)
+	assert.Len(t, result.RoutingTable.Tools, 4,
+		"deny must not remove tools from the routing table")
+	assert.Contains(t, result.RoutingTable.Tools, "backend2_tool_b",
+		"an unlisted backend's tools remain routable for composite tools")
+}
+
+// TestDefaultAggregator_WarnsOnUnmatchedToolConfig pins the diagnostic for a typo
+// in tools[].workload. Under deny a typo means the real backend has no entry and
+// so contributes nothing, and the only other symptom is a short tools/list — the
+// detection is what makes that debuggable.
+func TestDefaultAggregator_WarnsOnUnmatchedToolConfig(t *testing.T) {
+	t.Parallel()
+
+	backends, _ := twoBackendCaps()
+
+	t.Run("reports an entry matching no backend", func(t *testing.T) {
+		t.Parallel()
+		aggCfg := &config.AggregationConfig{
+			DefaultToolVisibility: config.DefaultToolVisibilityDeny,
+			Tools: []*config.WorkloadToolConfig{
+				{Workload: "backend1"},
+				{Workload: "backend1typo"},
+			},
+		}
+		agg := NewDefaultAggregator(nil, NewPrefixConflictResolver("{workload}_"), aggCfg, nil)
+
+		da, ok := agg.(*defaultAggregator)
+		require.True(t, ok)
+		assert.Equal(t, []string{"backend1typo"}, da.unmatchedToolConfigWorkloads(backends),
+			"only the entry naming no backend in the group is reported")
+	})
+
+	t.Run("reports nothing when every entry matches", func(t *testing.T) {
+		t.Parallel()
+		aggCfg := &config.AggregationConfig{
+			Tools: []*config.WorkloadToolConfig{{Workload: "backend1"}, {Workload: "backend2"}},
+		}
+		agg := NewDefaultAggregator(nil, NewPrefixConflictResolver("{workload}_"), aggCfg, nil)
+
+		da, ok := agg.(*defaultAggregator)
+		require.True(t, ok)
+		assert.Empty(t, da.unmatchedToolConfigWorkloads(backends))
+	})
+}
+
+func TestDefaultAggregator_PendingBackend(t *testing.T) {
+	t.Parallel()
+
+	needsAuth := authtypes.NewDelegatedAuthRequiredError("github", errors.New("needs authorization"))
+
+	t.Run("QueryCapabilities marks the backend pending", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name string
+			err  error
+			cfg  *config.AggregationConfig
+		}{
+			{name: "bare", err: needsAuth},
+			{name: "wrapped", err: fmt.Errorf("auth failed for backend: %w", needsAuth)},
+			{
+				name: "with tool overrides configured",
+				err:  needsAuth,
+				cfg: &config.AggregationConfig{Tools: []*config.WorkloadToolConfig{{
+					Workload:  "backend1",
+					Overrides: map[string]*config.ToolOverride{"x": {Name: "y"}},
+				}}},
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				ctrl := gomock.NewController(t)
+				mockClient := mocks.NewMockBackendClient(ctrl)
+				mockClient.EXPECT().ListCapabilities(gomock.Any(), gomock.Any()).Return(nil, tt.err)
+
+				agg := NewDefaultAggregator(mockClient, nil, tt.cfg, nil)
+				result, err := agg.QueryCapabilities(context.Background(), newTestBackend("backend1"))
+
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				assert.Equal(t, "backend1", result.BackendID)
+				assert.Same(t, needsAuth, result.Pending)
+				assert.Empty(t, result.Tools)
+				assert.Empty(t, result.Resources)
+				assert.Empty(t, result.Prompts)
+			})
+		}
+	})
+
+	t.Run("other errors still drop the backend", func(t *testing.T) {
+		t.Parallel()
+		elicitation, err := vmcp.NewURLElicitation("id-1", "https://example.com/connect", "Connect your account")
+		require.NoError(t, err)
+		elicitationErr, err := vmcp.NewURLElicitationRequiredError(elicitation)
+		require.NoError(t, err)
+		var typedNil *authtypes.DelegatedAuthRequiredError
+		tests := []struct {
+			name string
+			err  error
+		}{
+			{name: "credential unavailable", err: authtypes.ErrDelegatedCredentialUnavailable},
+			{
+				name: "upstream token not found",
+				err:  fmt.Errorf("provider %q: %w", "github", authtypes.ErrUpstreamTokenNotFound),
+			},
+			{name: "plain error", err: errors.New("connection failed")},
+			{
+				name: "authorization denial outranks the credential failure",
+				err:  fmt.Errorf("%w: %w", vmcp.ErrAuthorizationFailed, needsAuth),
+			},
+			{
+				name: "URL elicitation outranks the credential failure",
+				err:  fmt.Errorf("%w: %w", elicitationErr, needsAuth),
+			},
+			{name: "typed nil credential error", err: fmt.Errorf("x: %w", typedNil)},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				ctrl := gomock.NewController(t)
+				mockClient := mocks.NewMockBackendClient(ctrl)
+				mockClient.EXPECT().ListCapabilities(gomock.Any(), gomock.Any()).Return(nil, tt.err)
+
+				agg := NewDefaultAggregator(mockClient, nil, nil, nil)
+				result, err := agg.QueryCapabilities(context.Background(), newTestBackend("backend1"))
+				require.ErrorIs(t, err, tt.err)
+				assert.Nil(t, result)
+
+				mockClient.EXPECT().ListCapabilities(gomock.Any(), gomock.Any()).Return(nil, tt.err)
+				_, err = agg.AggregateCapabilities(context.Background(), []vmcp.Backend{newTestBackend("backend1")})
+				require.ErrorIs(t, err, ErrNoBackendCapabilities)
+			})
+		}
+	})
+
+	t.Run("Resolve and Merge carry the pending backends", func(t *testing.T) {
+		t.Parallel()
+		agg := NewDefaultAggregator(nil, nil, nil, nil)
+		capabilities := map[string]*BackendCapabilities{
+			"pending": {BackendID: "pending", Pending: needsAuth},
+			"healthy": {BackendID: "healthy", Tools: []vmcp.Tool{newTestTool("healthy_tool", "healthy")}},
+		}
+
+		resolved, err := agg.ResolveConflicts(context.Background(), capabilities)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]*authtypes.DelegatedAuthRequiredError{"pending": needsAuth}, resolved.Pending)
+
+		registry := vmcp.NewImmutableRegistry([]vmcp.Backend{newTestBackend("pending"), newTestBackend("healthy")})
+		aggregated, err := agg.MergeCapabilities(context.Background(), resolved, registry)
+		require.NoError(t, err)
+		assert.Equal(t, resolved.Pending, aggregated.Pending)
+	})
+
+	t.Run("AggregateCapabilities reports pending backends", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name        string
+			pending     []string
+			failed      []string
+			healthy     []string
+			wantTools   []string
+			wantPending map[string]*authtypes.DelegatedAuthRequiredError
+		}{
+			{
+				name:        "pending-only set returns a view",
+				pending:     []string{"backend1"},
+				wantPending: map[string]*authtypes.DelegatedAuthRequiredError{"backend1": needsAuth},
+			},
+			{
+				name:        "mixed pending and healthy backends",
+				pending:     []string{"pending"},
+				healthy:     []string{"healthy"},
+				wantTools:   []string{"healthy_tool"},
+				wantPending: map[string]*authtypes.DelegatedAuthRequiredError{"pending": needsAuth},
+			},
+			{
+				name:        "one pending and one failed backend returns a view",
+				pending:     []string{"pending"},
+				failed:      []string{"failed"},
+				wantPending: map[string]*authtypes.DelegatedAuthRequiredError{"pending": needsAuth},
+			},
+			{
+				name:      "no pending backend leaves Pending nil",
+				healthy:   []string{"backend1"},
+				wantTools: []string{"backend1_tool"},
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				ctrl := gomock.NewController(t)
+				mockClient := mocks.NewMockBackendClient(ctrl)
+				isPending := map[string]bool{}
+				var backends []vmcp.Backend
+				for _, id := range tt.pending {
+					isPending[id] = true
+					backends = append(backends, newTestBackend(id))
+				}
+				isFailed := map[string]bool{}
+				for _, id := range tt.failed {
+					isFailed[id] = true
+					backends = append(backends, newTestBackend(id))
+				}
+				for _, id := range tt.healthy {
+					backends = append(backends, newTestBackend(id))
+				}
+				mockClient.EXPECT().ListCapabilities(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, target *vmcp.BackendTarget) (*vmcp.CapabilityList, error) {
+						if isFailed[target.WorkloadID] {
+							return nil, errors.New("connection failed")
+						}
+						if isPending[target.WorkloadID] {
+							return nil, needsAuth
+						}
+						return newTestCapabilityList(withTools(newTestTool(target.WorkloadID+"_tool", target.WorkloadID))), nil
+					}).Times(len(backends))
+
+				agg := NewDefaultAggregator(mockClient, nil, nil, nil)
+				result, err := agg.AggregateCapabilities(context.Background(), backends)
+
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				var gotTools []string
+				for _, tool := range result.Tools {
+					gotTools = append(gotTools, tool.Name)
+				}
+				assert.Equal(t, tt.wantTools, gotTools)
+				assert.Equal(t, tt.wantPending, result.Pending)
+				assert.Nil(t, result.UnavailableLists, "a pending backend is not a failed listing")
+			})
+		}
 	})
 }

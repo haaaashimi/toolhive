@@ -13,11 +13,14 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	"github.com/stacklok/toolhive/pkg/vmcp/session/optimizerdec"
 )
 
 // authzCallGate builds the pre-dispatch CallGate consulted once per POST on the
 // Streamable HTTP transport, BEFORE session validation and BEFORE the message
-// reaches the SDK. It re-runs the core admission decision for the gated methods so
+// reaches the SDK, but AFTER the session-ownership check (session_ownership.go),
+// so a call on a session the caller does not own is answered 404 before the gate.
+// It re-runs the core admission decision for the gated methods so
 // a Cedar-denied direct tools/call, resources/read, or prompts/get is rejected on
 // the wire as HTTP 403 + JSON-RPC error code 403 — instead of the SDK's 200/"not
 // found" (a filtered tool) or the tool-result 200/IsError fallback.
@@ -61,6 +64,12 @@ func (s *Server) authzCallGate() server.CallGate {
 		var message string
 		switch parsed.Method {
 		case "tools/call":
+			// Enabling the optimizer grants its meta-tools, as code mode's flag grants
+			// execute_tool_script; call_tool's target is checked by name in core.CallTool.
+			if s.optimizerFactory != nil &&
+				(parsed.ResourceID == optimizerdec.FindToolName || parsed.ResourceID == optimizerdec.CallToolName) {
+				return nil
+			}
 			err = s.core.CheckToolCall(ctx, identity, parsed.ResourceID, parsed.Arguments)
 			message = vmcp.DenyMessageToolCall
 		case "resources/read":
@@ -74,14 +83,23 @@ func (s *Server) authzCallGate() server.CallGate {
 			//
 			// This default is deliberately fail-OPEN, unlike pkg/authz's
 			// MCPMethodToFeatureOperation ("methods not in this map are denied by
-			// default"). The gate mirrors the core admission seam, which only
-			// authorizes tools/resources/prompts today; elicitation/create,
-			// sampling/createMessage, and tasks/* have no admission decision yet, so
-			// denying them here would diverge from the core rather than enforce a
-			// real policy. To gate a NEW verb: add a Check* method on core.VMCP for
-			// it and a case above — do NOT flip this default to deny, which would
-			// reject protocol methods (initialize/ping/list/notifications) that must
-			// always pass.
+			// default"). The gate mirrors the core admission seam. For methods with
+			// NO admission decision at all (elicitation/create, sampling/createMessage,
+			// tasks/*), denying here would diverge from the core rather than enforce a
+			// real policy.
+			//
+			// Two methods DO carry a core admission decision but are intentionally
+			// NOT wire-gated here — this is a conscious choice, not an oversight:
+			//   - completion/complete: core.Complete authorizes the underlying prompt/
+			//     resource ref at dispatch.
+			//   - resources/subscribe: core validates the URI via LookupResource at
+			//     dispatch.
+			// Both are enforced at dispatch instead of on the wire because they are not
+			// argument-conditional in the way the gate's parsed-args fast path assumes,
+			// and their denials already surface through the core's error mapping. To
+			// gate a NEW verb on the wire: add a Check* method on core.VMCP for it and a
+			// case above — do NOT flip this default to deny, which would reject protocol
+			// methods (initialize/ping/list/notifications) that must always pass.
 			return nil
 		}
 
@@ -100,6 +118,9 @@ func (s *Server) authzCallGate() server.CallGate {
 			return nil
 		}
 
+		// Mark the refusal for the audit middleware, which wraps this gate, so
+		// it records the 403 as a policy refusal rather than a backend answer.
+		markAuthorizationDenial(ctx, err)
 		// HTTPStatus left zero ⇒ the shim writes HTTP 403 (see server.Denial).
 		return &server.Denial{Code: mcpparser.JSONRPCCodeDenied, Message: message}
 	}

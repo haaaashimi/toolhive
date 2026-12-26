@@ -95,7 +95,7 @@ func TestRemoteQueryForwarding(t *testing.T) {
 				"127.0.0.1", 0, targetURI,
 				nil, nil, nil,
 				false, true, "streamable-http",
-				nil, nil,
+				nil, nil, nil,
 				"", false,
 				nil, // middlewares
 				opts...,
@@ -121,7 +121,7 @@ func TestRemoteQueryForwarding(t *testing.T) {
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", "application/json")
 
-			client := &http.Client{Timeout: 5 * time.Second}
+			client := &http.Client{Transport: newTestTransport(t), Timeout: 5 * time.Second}
 			resp, err := client.Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
@@ -225,7 +225,7 @@ func TestRemotePathForwarding(t *testing.T) {
 				"127.0.0.1", 0, targetURI,
 				nil, nil, nil,
 				false, true, "streamable-http",
-				nil, nil,
+				nil, nil, nil,
 				"", false,
 				nil, // middlewares
 				opts...,
@@ -248,7 +248,7 @@ func TestRemotePathForwarding(t *testing.T) {
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", "application/json")
 
-			client := &http.Client{Timeout: 5 * time.Second}
+			client := &http.Client{Transport: newTestTransport(t), Timeout: 5 * time.Second}
 			resp, err := client.Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()

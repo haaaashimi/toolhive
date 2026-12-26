@@ -6,7 +6,6 @@ package optimizerdec_test
 import (
 	"context"
 	"errors"
-	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -53,6 +52,12 @@ func TestOptimizerDecorator_Tools(t *testing.T) {
 		require.Len(t, got, 2)
 		assert.Equal(t, "find_tool", got[0].Name)
 		assert.Equal(t, "call_tool", got[1].Name)
+		require.NotNil(t, got[0].Annotations)
+		assert.True(t, *got[0].Annotations.ReadOnlyHint)
+		assert.False(t, *got[0].Annotations.DestructiveHint)
+		assert.True(t, *got[0].Annotations.IdempotentHint)
+		assert.False(t, *got[0].Annotations.OpenWorldHint)
+		assert.Nil(t, got[1].Annotations)
 		// Both tools must have non-empty input schemas.
 		assert.NotEmpty(t, got[0].InputSchema)
 		assert.NotEmpty(t, got[1].InputSchema)
@@ -197,29 +202,4 @@ func TestOptimizerDecorator_CallTool_CallTool(t *testing.T) {
 
 		require.Error(t, err)
 	})
-}
-
-// TestCallToolArgConstantsMatchStructTags verifies that CallToolArgToolName and
-// CallToolArgParameters match the json tags on optimizer.CallToolInput. The middleware
-// uses these constants to look up fields from parsed arguments; a mismatch causes an
-// authz bypass or parameters being silently dropped.
-func TestCallToolArgConstantsMatchStructTags(t *testing.T) {
-	t.Parallel()
-
-	typ := reflect.TypeOf(optimizer.CallToolInput{})
-
-	cases := []struct {
-		field    string
-		constant string
-	}{
-		{"ToolName", optimizerdec.CallToolArgToolName},
-		{"Parameters", optimizerdec.CallToolArgParameters},
-	}
-
-	for _, tc := range cases {
-		f, ok := typ.FieldByName(tc.field)
-		require.True(t, ok, "optimizer.CallToolInput must have a %s field", tc.field)
-		assert.Equal(t, tc.constant, f.Tag.Get("json"),
-			"constant for %s must match its json struct tag", tc.field)
-	}
 }

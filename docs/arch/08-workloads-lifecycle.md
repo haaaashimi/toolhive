@@ -18,6 +18,7 @@ stateDiagram-v2
     [*] --> Starting: Deploy
     Starting --> Running: Success
     Starting --> Error: Failed
+    Starting --> Unhealthy: Remote Health Failed
 
     Running --> Stopping: Stop
     Running --> Unhealthy: Health Failed
@@ -30,9 +31,14 @@ stateDiagram-v2
     Stopped --> Removing: Delete
 
     Unauthenticated --> Starting: Re-authenticate
+    Unauthenticated --> Stopping: Stop
     Unauthenticated --> Removing: Delete
 
+    Unhealthy --> Running: Remote Health Recovered
+    Unhealthy --> Stopping: Stop
+
     AuthRetrying --> Running: Refresh Succeeds
+    AuthRetrying --> Stopping: Stop
     AuthRetrying --> Unauthenticated: Ceiling Exceeded or Permanent Error
 
     Removing --> [*]: Success
@@ -44,6 +50,22 @@ stateDiagram-v2
 - `starting`, `running`, `stopping`, `stopped`
 - `removing`, `error`, `unhealthy`, `unauthenticated`, `auth_retrying`
 - `policy_stopped`, `unknown`
+
+A local workload whose health checks fail has its proxy stopped, so
+`unhealthy` is terminal until it is restarted. A remote workload's proxy keeps
+running and remains configured in MCP clients in `unhealthy`, `auth_retrying`,
+and `unauthenticated`: health checks return an `unhealthy` remote workload to
+`running` when the remote server passes again, background refresh retries
+`auth_retrying` until recovery or timeout, and `unauthenticated` keeps serving
+and rejecting requests until the user stops or re-authenticates it. Default
+`thv list` (without `-a`) surfaces all three alongside `running`, showing the
+status context "Remote server failed health checks" for `unhealthy` remote
+workloads. Stopping a remote workload whose proxy is still running, whether it
+is `starting`, `running`, `unhealthy`, `auth_retrying` or `unauthenticated`,
+stops the proxy, removes its client configuration and marks it `stopped`. A
+health check failing during shutdown or after removal leaves `stopping`,
+`stopped`, and `removing` in place (best-effort; see
+[Transport Architecture](03-transport-architecture.md#health-checks)).
 
 The `auth_retrying` cadence and ceiling can be tuned via environment
 variables on the proxy process:
@@ -142,9 +164,9 @@ Stop and delete terminate the proxy using its recorded PID. When PID-based termi
 
 ### List
 
-Listing combines container workloads from the runtime with remote workloads from persisted state. The manager can filter workloads by label or group, and can optionally include stopped workloads.
+Listing combines container workloads from the runtime with remote workloads from persisted state. The manager can filter workloads by label or group, and can optionally include stopped workloads. The manager delegates to `pkg/workloads/lister`, which library embedders can import on its own: it decodes only the run configuration fields it lists and does not link the runner, transports or Kubernetes. Unlike the manager, it does not migrate plaintext remote auth secrets on read.
 
-**Implementation**: `pkg/workloads/manager.go`
+**Implementation**: `pkg/workloads/lister/`
 
 ## Batch Operations
 

@@ -11,7 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/net/http/httpguts"
+
 	httpval "github.com/stacklok/toolhive-core/validation/http"
+	pkgauth "github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/transport/middleware"
 	"github.com/stacklok/toolhive/pkg/vmcp"
@@ -56,6 +59,15 @@ func (v *DefaultValidator) Validate(cfg *Config) error {
 	if err := v.validateIncomingAuth(cfg.IncomingAuth); err != nil {
 		errors = append(errors, err.Error())
 	}
+	if err := ValidateScopeAuthorization(cfg); err != nil {
+		errors = append(errors, err.Error())
+	}
+
+	// The proxy token header rules also read passthroughHeaders, so they take
+	// the whole config.
+	if err := ValidateProxyTokenHeader(cfg); err != nil {
+		errors = append(errors, err.Error())
+	}
 
 	// Validate outgoing authentication
 	if err := v.validateOutgoingAuth(cfg.OutgoingAuth); err != nil {
@@ -69,6 +81,11 @@ func (v *DefaultValidator) Validate(cfg *Config) error {
 
 	// Validate operational configuration
 	if err := v.validateOperational(cfg.Operational); err != nil {
+		errors = append(errors, err.Error())
+	}
+
+	// Validate session storage
+	if err := v.validateSessionStorage(cfg.SessionStorage); err != nil {
 		errors = append(errors, err.Error())
 	}
 
@@ -102,6 +119,16 @@ func (v *DefaultValidator) Validate(cfg *Config) error {
 	return nil
 }
 
+// validateCodeMode checks what the CRD schema enforces, for the CLI/YAML path,
+// which has no admission; serve would refuse it at startup. Defaults are
+// applied by the codemode package.
+func validateCodeMode(c *CodeModeConfig) error {
+	if c != nil && c.MaxConcurrentScripts != nil && *c.MaxConcurrentScripts < 0 {
+		return fmt.Errorf("codeMode.maxConcurrentScripts must not be negative")
+	}
+	return nil
+}
+
 func (*DefaultValidator) validateBasicFields(cfg *Config) error {
 	if cfg.Name == "" {
 		return fmt.Errorf("name is required")
@@ -111,7 +138,14 @@ func (*DefaultValidator) validateBasicFields(cfg *Config) error {
 		return fmt.Errorf("group reference is required")
 	}
 
-	return nil
+	// Checked here so that validate rejects what serve would refuse at startup
+	if cfg.Instructions != nil {
+		if err := cfg.Instructions.Validate(); err != nil {
+			return fmt.Errorf("instructions: %w", err)
+		}
+	}
+
+	return validateCodeMode(cfg.CodeMode)
 }
 
 func (*DefaultValidator) validateStaticBackends(backends []StaticBackendConfig) error {
@@ -173,6 +207,10 @@ func (v *DefaultValidator) validateIncomingAuth(auth *IncomingAuthConfig) error 
 		// - PKCE flows (public clients)
 		// - Token validation without introspection
 		// - Kubernetes service account token validation
+
+		if err := ValidateOIDCFilePaths(auth.OIDC); err != nil {
+			return err
+		}
 	}
 
 	// Validate authorization configuration
@@ -218,6 +256,16 @@ func (v *DefaultValidator) validateOutgoingAuth(auth *OutgoingAuthConfig) error 
 
 	// Validate per-backend strategies
 	for backendName, strategy := range auth.Backends {
+		// The discovered marker defers to the backend workload's own auth, which
+		// only exists when backends are discovered from Kubernetes. It is accepted
+		// per backend in that mode and nowhere else (never as the default).
+		if strategy != nil && strategy.Type == authtypes.StrategyTypeDiscovered {
+			if auth.Source != "discovered" {
+				return fmt.Errorf("outgoingAuth.backends.%s: type %q requires outgoingAuth.source \"discovered\"",
+					backendName, authtypes.StrategyTypeDiscovered)
+			}
+			continue
+		}
 		if err := v.validateBackendAuthStrategy(backendName, strategy); err != nil {
 			return fmt.Errorf("outgoingAuth.backends.%s: %w", backendName, err)
 		}
@@ -340,7 +388,61 @@ func (v *DefaultValidator) validateAggregation(agg *AggregationConfig) error {
 		return err
 	}
 
+	// Mirrors the CRD's enum for the CLI path, which has no API-server admission
+	// to reject a bad value. "" is accepted and means allow, so configs written
+	// before this setting existed stay valid.
+	switch agg.DefaultToolVisibility {
+	case "", DefaultToolVisibilityAllow, DefaultToolVisibilityDeny:
+	default:
+		return fmt.Errorf("defaultToolVisibility must be one of: allow, deny")
+	}
+
+	if err := validateDenyVisibilityPriorityOrder(agg); err != nil {
+		return err
+	}
+
 	return v.validateToolConfigurations(agg.Tools)
+}
+
+// validateDenyVisibilityPriorityOrder rejects a priorityOrder entry that has no
+// corresponding Tools entry when DefaultToolVisibility is deny.
+//
+// Conflict resolution runs BEFORE the advertising filter, and priorityOrder is
+// independent of Tools. So an unlisted backend can win a name conflict — dropping
+// the listed backend's version of that tool at resolution — and then be withheld
+// by deny, leaving the tool advertised by nobody. That is strictly worse than
+// allow, where the winner at least stays visible.
+//
+// Rejecting the combination up front is cheaper than reordering the pipeline,
+// which would mean resolving conflicts twice: once over the visible candidates
+// and once over the complete set that composite tools route against.
+//
+// validateAggregation guarantees ConflictResolutionConfig is non-nil before
+// calling this, so it is safe to dereference below.
+func validateDenyVisibilityPriorityOrder(agg *AggregationConfig) error {
+	if agg.DefaultToolVisibility != DefaultToolVisibilityDeny ||
+		agg.ConflictResolution != vmcp.ConflictStrategyPriority {
+		return nil
+	}
+
+	listed := make(map[string]struct{}, len(agg.Tools))
+	for _, wl := range agg.Tools {
+		if wl != nil {
+			listed[wl.Workload] = struct{}{}
+		}
+	}
+
+	for _, workload := range agg.ConflictResolutionConfig.PriorityOrder {
+		if _, ok := listed[workload]; !ok {
+			return fmt.Errorf(
+				"defaultToolVisibility deny with priority strategy: priorityOrder entry %q has no tools entry; "+
+					"it could win a name conflict and then be withheld, hiding the tool entirely. "+
+					"Add a tools entry for %q or remove it from priorityOrder",
+				workload, workload)
+		}
+	}
+
+	return nil
 }
 
 // validateConflictStrategy validates strategy-specific configuration
@@ -397,6 +499,14 @@ func (*DefaultValidator) validateToolOverrides(overrides map[string]*ToolOverrid
 	return nil
 }
 
+// validateSessionStorage checks that TLS is only configured for the redis provider.
+func (*DefaultValidator) validateSessionStorage(storage *SessionStorageConfig) error {
+	if storage != nil && storage.TLS != nil && storage.Provider != "redis" {
+		return fmt.Errorf("session storage TLS requires provider redis")
+	}
+	return nil
+}
+
 func (v *DefaultValidator) validateOperational(ops *OperationalConfig) error {
 	if ops == nil {
 		return nil // Operational config is optional (defaults apply)
@@ -404,14 +514,8 @@ func (v *DefaultValidator) validateOperational(ops *OperationalConfig) error {
 
 	// Validate timeouts
 	if ops.Timeouts != nil {
-		if ops.Timeouts.Default <= 0 {
-			return fmt.Errorf("operational.timeouts.default must be positive")
-		}
-
-		for workload, timeout := range ops.Timeouts.PerWorkload {
-			if timeout <= 0 {
-				return fmt.Errorf("operational.timeouts.perWorkload.%s must be positive", workload)
-			}
+		if err := validateTimeouts(ops.Timeouts); err != nil {
+			return err
 		}
 	}
 
@@ -420,6 +524,34 @@ func (v *DefaultValidator) validateOperational(ops *OperationalConfig) error {
 		if err := v.validateFailureHandling(ops.FailureHandling); err != nil {
 			return fmt.Errorf("operational.failureHandling: %w", err)
 		}
+	}
+
+	return nil
+}
+
+func validateTimeouts(t *TimeoutConfig) error {
+	if t.Default <= 0 {
+		return fmt.Errorf("operational.timeouts.default must be positive")
+	}
+
+	for workload, timeout := range t.PerWorkload {
+		if timeout <= 0 {
+			return fmt.Errorf("operational.timeouts.perWorkload.%s must be positive", workload)
+		}
+	}
+
+	// Both are optional, so zero (unset) is allowed; only negatives are invalid.
+	if t.BackendInit < 0 {
+		return fmt.Errorf("operational.timeouts.backendInit must not be negative")
+	}
+	if t.SessionInit < 0 {
+		return fmt.Errorf("operational.timeouts.sessionInit must not be negative")
+	}
+	// The session deadline caps every backend's allowance, so a longer
+	// per-backend value could never be reached. Mirrors the CEL rule on
+	// TimeoutConfig for defense-in-depth: the CLI/YAML path has no admission.
+	if t.BackendInit > 0 && t.SessionInit > 0 && t.BackendInit > t.SessionInit {
+		return fmt.Errorf("operational.timeouts.sessionInit must not be shorter than operational.timeouts.backendInit")
 	}
 
 	return nil
@@ -527,6 +659,16 @@ func (*DefaultValidator) validateCompositeToolRefs(refs []CompositeToolRef) erro
 	return nil
 }
 
+// The standalone header-forward middleware deliberately allows Authorization
+// (an operator may legitimately forward it), but for vMCP passthrough the
+// documented contract is stricter: Authorization and Cookie are rejected at
+// startup because forwarding caller-supplied credentials verbatim to every
+// backend is a credential-leak footgun, not a pass-through use case.
+var vmcpRestrictedHeaders = map[string]bool{
+	"Authorization": true,
+	"Cookie":        true,
+}
+
 func (*DefaultValidator) validatePassthroughHeaders(cfg *Config) error {
 	for i, name := range cfg.PassthroughHeaders {
 		if name == "" {
@@ -535,7 +677,7 @@ func (*DefaultValidator) validatePassthroughHeaders(cfg *Config) error {
 
 		canonical := http.CanonicalHeaderKey(name)
 
-		if middleware.RestrictedHeaders[canonical] {
+		if middleware.RestrictedHeaders[canonical] || vmcpRestrictedHeaders[canonical] {
 			return fmt.Errorf("passthroughHeaders[%d]: %q is a restricted header and cannot be forwarded", i, canonical)
 		}
 
@@ -544,6 +686,42 @@ func (*DefaultValidator) validatePassthroughHeaders(cfg *Config) error {
 		}
 	}
 	return nil
+}
+
+// ValidateProxyTokenHeader refuses incomingAuth.oidc.tokenHeader settings that
+// cannot work: an invalid header name, token introspection (the proxy forwards
+// a signed JWT that is validated locally), and listing the header in
+// passthroughHeaders (it carries the caller's credential, like Authorization
+// does by default). The operator also runs it before writing the ConfigMap,
+// because a failure at vMCP startup shows up only as a crash loop.
+func ValidateProxyTokenHeader(cfg *Config) error {
+	tokenHeader := proxyTokenHeader(cfg)
+	if tokenHeader == "" {
+		return nil
+	}
+	if !httpguts.ValidHeaderFieldName(tokenHeader) {
+		return fmt.Errorf("incomingAuth.oidc.tokenHeader %q is not a valid HTTP header name", tokenHeader)
+	}
+	if cfg.IncomingAuth.OIDC.IntrospectionURL != "" {
+		return fmt.Errorf("incomingAuth.oidc.introspectionUrl cannot be used with tokenHeader %q: "+
+			"the proxy forwards a signed JWT, which is validated locally", tokenHeader)
+	}
+	for i, name := range cfg.PassthroughHeaders {
+		if http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey(tokenHeader) {
+			return fmt.Errorf("passthroughHeaders[%d]: %q is incomingAuth.oidc.tokenHeader, which carries the caller's "+
+				"credential, and cannot be forwarded", i, http.CanonicalHeaderKey(name))
+		}
+	}
+	return nil
+}
+
+// proxyTokenHeader returns incomingAuth.oidc.tokenHeader when OIDC incoming
+// auth reads tokens from a header other than Authorization, and "" otherwise.
+func proxyTokenHeader(cfg *Config) string {
+	if !hasOIDCIncoming(cfg) || pkgauth.IsAuthorizationHeader(cfg.IncomingAuth.OIDC.TokenHeader) {
+		return ""
+	}
+	return cfg.IncomingAuth.OIDC.TokenHeader
 }
 
 // Note: Workflow step validation is now handled by the shared ValidateWorkflowSteps function
@@ -577,6 +755,12 @@ func ValidateAuthServerIntegration(cfg *Config, rc *authserver.RunConfig) error 
 		return err
 	}
 
+	// Clients send the auth server's tokens in Authorization, which a proxy
+	// token header makes the middleware ignore.
+	if err := ValidateAuthServerTokenHeader(cfg, rc); err != nil {
+		return err
+	}
+
 	// Every upstream_inject providerName must reference an existing upstream.
 	if err := validateUpstreamInjectProviders(rc, strategies); err != nil {
 		return err
@@ -587,7 +771,13 @@ func ValidateAuthServerIntegration(cfg *Config, rc *authserver.RunConfig) error 
 }
 
 // validateAuthServerRunConfig performs lightweight structural validation of the
-// auth server RunConfig (issuer, upstreams, allowed audiences).
+// auth server RunConfig (issuer, upstreams, allowed audiences). A config with no
+// upstreams must have delegate clients, SPIFFE client associations or a JWT
+// bearer issuer policy, judged on the normalized inbound grants, so errors from
+// NormalizeInboundGrants, such as conflicting legacy and canonical grants, are
+// returned here too. It also runs RunConfig.ValidateUpstreamCallbacks, so a
+// redirect URI or OAuth 2.0 issuer the callback cannot use fails validation,
+// not only startup.
 func validateAuthServerRunConfig(rc *authserver.RunConfig) error {
 	if rc == nil {
 		return nil
@@ -596,13 +786,26 @@ func validateAuthServerRunConfig(rc *authserver.RunConfig) error {
 		return fmt.Errorf("auth server issuer is required")
 	}
 	if len(rc.Upstreams) == 0 {
-		return fmt.Errorf("auth server requires at least one upstream")
+		// Delegate clients and JWT bearer policies can each be declared in the
+		// deprecated top-level shape or the canonical inbound_grants shape, and
+		// the canonical JWT bearer policy only reaches TrustedIssuers after
+		// normalization. Judge the same effective view the runtime uses.
+		normalized, err := authserver.NormalizeInboundGrants(rc)
+		if err != nil {
+			return fmt.Errorf("auth server inbound grants are invalid: %w", err)
+		}
+		hasSPIFFEClients := rc.InboundGrants != nil && len(rc.InboundGrants.SPIFFEClientAuth) > 0
+		if len(normalized.DelegateClients) == 0 && !hasSPIFFEClients &&
+			!authserver.JWTBearerGrantEnabled(normalized.TrustedIssuers) {
+			return fmt.Errorf("auth server requires at least one upstream unless delegate clients, SPIFFE client " +
+				"associations or a trusted issuer with JWT bearer grant is configured")
+		}
 	}
 	// AllowedAudiences is required for MCP compliance (RFC 8707).
 	if len(rc.AllowedAudiences) == 0 {
 		return fmt.Errorf("auth server requires at least one allowed audience (MCP clients must send RFC 8707 resource parameter)")
 	}
-	return nil
+	return rc.ValidateUpstreamCallbacks()
 }
 
 // validateUpstreamInjectProviders checks that every upstream_inject strategy
@@ -670,6 +873,22 @@ func validateAuthServerIncomingAuthConsistency(cfg *Config, rc *authserver.RunCo
 	return nil
 }
 
+// ValidateAuthServerTokenHeader refuses incomingAuth.oidc.tokenHeader together
+// with the embedded auth server. Clients send the tokens the auth server issues
+// in Authorization, but with a proxy token header the OIDC middleware reads
+// only that header, so every request would be refused. Standalone vmcp serve
+// calls it directly because it does not run ValidateAuthServerIntegration.
+func ValidateAuthServerTokenHeader(cfg *Config, rc *authserver.RunConfig) error {
+	if rc == nil {
+		return nil
+	}
+	if tokenHeader := proxyTokenHeader(cfg); tokenHeader != "" {
+		return fmt.Errorf("incomingAuth.oidc.tokenHeader %q cannot be used with the embedded auth server: "+
+			"its clients send tokens in Authorization, which tokenHeader makes vMCP ignore", tokenHeader)
+	}
+	return nil
+}
+
 // hasOIDCIncoming reports whether the config has OIDC incoming auth fully configured.
 func hasOIDCIncoming(cfg *Config) bool {
 	return cfg.IncomingAuth != nil &&
@@ -732,4 +951,35 @@ func upstreamExists(rc *authserver.RunConfig, providerName string) bool {
 		}
 	}
 	return false
+}
+
+// ValidateOIDCFilePaths checks the file path fields of an incoming OIDC
+// configuration (caBundlePath and jwksAuthTokenPath). Each path, when set,
+// must be absolute and must not contain a null byte or "..". A nil config is
+// valid. The operator calls this before writing the vMCP ConfigMap so a bad
+// path is reported on the VirtualMCPServer status rather than as a vMCP
+// startup failure; Validate also calls it when vMCP loads its configuration.
+func ValidateOIDCFilePaths(oidc *OIDCConfig) error {
+	if oidc == nil {
+		return nil
+	}
+	if err := validateOIDCFilePath("caBundlePath", oidc.CABundlePath); err != nil {
+		return err
+	}
+	return validateOIDCFilePath("jwksAuthTokenPath", oidc.JWKSAuthTokenPath)
+}
+
+// validateOIDCFilePath rejects null bytes, path traversal, and relative paths
+// in an optional incomingAuth.oidc file path field. An empty path is valid.
+func validateOIDCFilePath(field, path string) error {
+	if path == "" {
+		return nil
+	}
+	if strings.ContainsRune(path, 0) || strings.Contains(path, "..") {
+		return fmt.Errorf("incomingAuth.oidc.%s contains invalid path characters", field)
+	}
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("incomingAuth.oidc.%s must be an absolute path", field)
+	}
+	return nil
 }

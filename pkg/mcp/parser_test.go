@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -74,6 +75,17 @@ func TestParsingMiddleware(t *testing.T) {
 			expectedResID:  "greeting",
 		},
 		{
+			name:           "events/stream request",
+			method:         "POST",
+			path:           "/mcp",
+			contentType:    "application/json",
+			body:           `{"jsonrpc":"2.0","id":4,"method":"events/stream","params":{"name":"clock-tick","arguments":{"zone":"UTC"}}}`,
+			expectParsed:   true,
+			expectedMethod: "events/stream",
+			expectedID:     int64(4),
+			expectedResID:  "clock-tick",
+		},
+		{
 			name:           "ping request",
 			method:         "POST",
 			path:           "/messages",
@@ -104,20 +116,37 @@ func TestParsingMiddleware(t *testing.T) {
 			expectParsed: false,
 		},
 		{
-			name:         "non-JSON content type - not parsed",
-			method:       "POST",
-			path:         "/messages",
-			contentType:  "text/plain",
-			body:         "not json",
-			expectParsed: false,
+			name:           "non-JSON content type - parsed",
+			method:         "POST",
+			path:           "/messages",
+			contentType:    "text/plain",
+			body:           `{"jsonrpc":"2.0","id":1,"method":"ping"}`,
+			expectParsed:   true,
+			expectedMethod: "ping",
+			expectedID:     int64(1),
+			expectedResID:  "ping",
 		},
 		{
-			name:         "SSE endpoint - not parsed",
-			method:       "POST",
-			path:         "/sse",
-			contentType:  "application/json",
-			body:         `{"jsonrpc":"2.0","id":1,"method":"tools/call"}`,
-			expectParsed: false,
+			name:           "SSE endpoint - parsed",
+			method:         "POST",
+			path:           "/sse",
+			contentType:    "application/json",
+			body:           `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sse-tool"}}`,
+			expectParsed:   true,
+			expectedMethod: "tools/call",
+			expectedID:     int64(1),
+			expectedResID:  "sse-tool",
+		},
+		{
+			name:           "SSE suffix endpoint with query - parsed",
+			method:         "POST",
+			path:           "/x/sse?source=test",
+			contentType:    "application/json",
+			body:           `{"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"file:///sse.txt"}}`,
+			expectParsed:   true,
+			expectedMethod: "resources/read",
+			expectedID:     int64(11),
+			expectedResID:  "file:///sse.txt",
 		},
 		{
 			name:           "non-MCP path - now parsed",
@@ -235,6 +264,281 @@ func TestParsingMiddleware(t *testing.T) {
 	}
 }
 
+func TestParsingMiddlewareRejectsAmbiguousJSON(t *testing.T) {
+	t.Parallel()
+
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed","Name":"denied"}}`
+	nextCalled := false
+	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		nextCalled = true
+	})
+	req := httptest.NewRequest(http.MethodPost, "/messages", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+
+	ParsingMiddleware(next).ServeHTTP(recorder, req)
+
+	assert.False(t, nextCalled)
+	assert.Equal(t, http.StatusBadRequest, recorder.Code)
+	assert.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
+	assert.NotContains(t, recorder.Body.String(), "allowed")
+	assert.NotContains(t, recorder.Body.String(), "denied")
+
+	var response map[string]any
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	assert.Equal(t, "2.0", response["jsonrpc"])
+	_, hasID := response["id"]
+	assert.False(t, hasID)
+	errorBody, ok := response["error"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, float64(CodeInvalidRequest), errorBody["code"])
+	assert.Equal(t, "Invalid Request", errorBody["message"])
+}
+
+func TestParsingMiddlewareRejectsBOMPrefixedAmbiguousJSON(t *testing.T) {
+	t.Parallel()
+
+	body := "\xEF\xBB\xBF" + `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed","Name":"denied"}}`
+	nextCalled := false
+	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		nextCalled = true
+	})
+	req := httptest.NewRequest(http.MethodPost, "/messages", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+
+	ParsingMiddleware(next).ServeHTTP(recorder, req)
+
+	assert.Equal(t, http.StatusBadRequest, recorder.Code)
+	assert.False(t, nextCalled)
+}
+
+func TestParsingMiddlewareRejectsBodiesOnNonPOSTMethods(t *testing.T) {
+	t.Parallel()
+
+	const body = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"weather"}}`
+	tests := []struct {
+		name         string
+		method       string
+		body         string
+		chunked      bool // unknown length (Transfer-Encoding: chunked)
+		wantRejected bool
+	}{
+		{name: "GET without body", method: http.MethodGet},
+		{name: "DELETE without body", method: http.MethodDelete},
+		{name: "OPTIONS without body", method: http.MethodOptions},
+		{name: "lower-case post without body", method: "post"},
+		{name: "chunked GET with empty body", method: http.MethodGet, chunked: true},
+		{name: "GET with body", method: http.MethodGet, body: body, wantRejected: true},
+		{name: "DELETE with body", method: http.MethodDelete, body: body, wantRejected: true},
+		{name: "lower-case post with body", method: "post", body: body, wantRejected: true},
+		{name: "mixed-case Post with body", method: "Post", body: body, wantRejected: true},
+		{name: "PUT with body", method: http.MethodPut, body: body, wantRejected: true},
+		{name: "PATCH with body", method: http.MethodPatch, body: body, wantRejected: true},
+		{name: "chunked PUT with body", method: http.MethodPut, body: body, chunked: true, wantRejected: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var nextCalled bool
+			var forwarded []byte
+			next := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				nextCalled = true
+				var err error
+				forwarded, err = io.ReadAll(r.Body)
+				require.NoError(t, err)
+			})
+
+			req := httptest.NewRequest(tt.method, "/mcp", nil)
+			if tt.body != "" {
+				req = httptest.NewRequest(tt.method, "/mcp", strings.NewReader(tt.body))
+			}
+			if tt.chunked {
+				req.ContentLength = -1
+				req.Body = io.NopCloser(strings.NewReader(tt.body))
+			}
+			recorder := httptest.NewRecorder()
+
+			ParsingMiddleware(next).ServeHTTP(recorder, req)
+
+			if tt.wantRejected {
+				assert.False(t, nextCalled, "a body on a non-POST method must not reach the next handler")
+				assert.Equal(t, http.StatusBadRequest, recorder.Code)
+				return
+			}
+			assert.True(t, nextCalled)
+			assert.Equal(t, http.StatusOK, recorder.Code)
+			assert.Empty(t, forwarded)
+		})
+	}
+}
+
+func TestParsingMiddlewarePreservesValidBody(t *testing.T) {
+	t.Parallel()
+
+	const params = `{"name": "weather", "extension":{"keep":true}}`
+	const body = `{"jsonrpc":"2.0", "id":9007199254740993, "method":"tools/call", "params":` + params + `}`
+	var forwarded []byte
+	next := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		parsed := GetParsedMCPRequest(r.Context())
+		require.NotNil(t, parsed)
+		assert.Equal(t, "tools/call", parsed.Method)
+		assert.Equal(t, int64(9007199254740993), parsed.ID)
+		assert.Equal(t, "weather", parsed.ResourceID)
+		assert.Equal(t, json.RawMessage(params), parsed.Params)
+		var err error
+		forwarded, err = io.ReadAll(r.Body)
+		require.NoError(t, err)
+	})
+	req := httptest.NewRequest(http.MethodPost, "/messages", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+
+	ParsingMiddleware(next).ServeHTTP(httptest.NewRecorder(), req)
+
+	assert.Equal(t, []byte(body), forwarded)
+}
+
+func TestRepublishParsedMCPRequestRejectsUndecodableParams(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		body   string
+		wantID any
+	}{
+		{
+			name:   "exponent beyond float64",
+			body:   `{"jsonrpc":"2.0","id":9007199254740993,"method":"tools/call","params":{"name":"echo","arguments":{"x":1e1000}}}`,
+			wantID: int64(9007199254740993),
+		},
+		{
+			name:   "huge integer literal",
+			body:   `{"jsonrpc":"2.0","id":"req-1","method":"tools/call","params":{"name":"echo","arguments":{"x":` + strings.Repeat("9", 400) + `}}}`,
+			wantID: "req-1",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(http.MethodPost, "/messages", nil)
+			republished, err := RepublishParsedMCPRequest(req, []byte(tt.body))
+
+			assert.Nil(t, republished)
+			var coded CodedError
+			require.ErrorAs(t, err, &coded)
+			assert.Equal(t, CodeInvalidRequest, coded.Code())
+			assert.EqualError(t, err, "Invalid Request")
+			var withID interface{ RequestID() any }
+			require.ErrorAs(t, err, &withID)
+			assert.Equal(t, tt.wantID, withID.RequestID())
+		})
+	}
+}
+
+func TestParsingMiddlewareInitializeParams(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name      string
+		body      string
+		params    json.RawMessage
+		arguments map[string]any
+	}{
+		{name: "omitted params", body: `{"jsonrpc":"2.0","id":1,"method":"initialize"}`},
+		{
+			name:      "empty params object",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+			params:    json.RawMessage(`{}`),
+			arguments: map[string]any{},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler := ParsingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				parsed := GetParsedMCPRequest(r.Context())
+				require.NotNil(t, parsed)
+				assert.Equal(t, "initialize", parsed.Method)
+				assert.Equal(t, tt.params, parsed.Params)
+				assert.Equal(t, tt.arguments, parsed.Arguments)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/messages", strings.NewReader(tt.body)))
+			assert.Equal(t, http.StatusNoContent, rec.Code)
+		})
+	}
+}
+
+func TestParsingMiddlewareRejectsBatch(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "batch of requests",
+			body: `[{"jsonrpc":"2.0","id":1,"method":"tools/list"},` +
+				`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"danger"}}]`,
+		},
+		{
+			name: "batch with leading whitespace",
+			body: "  \n\t[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}]",
+		},
+		{
+			name: "empty batch",
+			body: `[]`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			// The next handler must never run for a batch: reaching it means the
+			// batch bypassed rejection and would hit the backend uninspected.
+			nextCalled := false
+			testHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				nextCalled = true
+				w.WriteHeader(http.StatusOK)
+			})
+
+			middleware := ParsingMiddleware(testHandler)
+
+			req := httptest.NewRequest("POST", "/messages", bytes.NewBufferString(tt.body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+
+			middleware.ServeHTTP(w, req)
+
+			assert.False(t, nextCalled, "batch must be rejected before the next handler")
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+
+			var resp struct {
+				JSONRPC string `json:"jsonrpc"`
+				Error   struct {
+					Code    int64  `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, "2.0", resp.JSONRPC)
+			assert.Equal(t, CodeInvalidRequest, resp.Error.Code)
+			assert.NotEmpty(t, resp.Error.Message)
+
+			// A batch has no single request id to echo. A tagged-struct
+			// decode (above) can't tell an absent "id" key apart from a
+			// present null -- both decode to the zero value -- so the
+			// omission is checked via a map decode instead.
+			var asMap map[string]any
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &asMap))
+			_, hasID := asMap["id"]
+			assert.False(t, hasID, `"id" key must be omitted, not present as null`)
+		})
+	}
+}
+
 func TestParsingMiddlewareModernHeaders(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -328,6 +632,27 @@ func TestExtractResourceAndArguments(t *testing.T) {
 				},
 				"capabilities": map[string]interface{}{},
 			},
+		},
+		{
+			name:               "skills/get with exact URI",
+			method:             "skills/get",
+			params:             `{"uri":"mcp://example/skill?version=1"}`,
+			expectedResourceID: "mcp://example/skill?version=1",
+			expectedArguments:  nil,
+		},
+		{
+			name:               "skills/get with non-string URI",
+			method:             "skills/get",
+			params:             `{"uri":42}`,
+			expectedResourceID: "",
+			expectedArguments:  nil,
+		},
+		{
+			name:               "skills/list with cursor",
+			method:             "skills/list",
+			params:             `{"cursor":"next-page"}`,
+			expectedResourceID: "next-page",
+			expectedArguments:  nil,
 		},
 		{
 			name:               "resources/read with URI",
@@ -705,6 +1030,17 @@ func TestExtractResourceAndArguments(t *testing.T) {
 			},
 		},
 		{
+			name:               "sampling/createMessage with multi-byte character across the cut",
+			method:             "sampling/createMessage",
+			params:             `{"systemPrompt":"` + strings.Repeat("a", 49) + `é and more","messages":[],"maxTokens":100}`,
+			expectedResourceID: strings.Repeat("a", 49),
+			expectedArguments: map[string]interface{}{
+				"systemPrompt": strings.Repeat("a", 49) + "é and more",
+				"messages":     []interface{}{},
+				"maxTokens":    float64(100),
+			},
+		},
+		{
 			name:               "resources/subscribe with missing uri",
 			method:             "resources/subscribe",
 			params:             `{"other":"value"}`,
@@ -855,14 +1191,85 @@ func TestExtractResourceAndArguments(t *testing.T) {
 			expectedResourceID: "",
 			expectedArguments:  map[string]interface{}{},
 		},
+		{
+			name:               "events/poll with name and arguments",
+			method:             "events/poll",
+			params:             `{"name":"clock-tick","arguments":{"zone":"UTC"},"cursor":"c1"}`,
+			expectedResourceID: "clock-tick",
+			expectedArguments:  map[string]interface{}{"zone": "UTC"},
+		},
+		{
+			name:               "events/stream with name and arguments",
+			method:             "events/stream",
+			params:             `{"name":"clock-tick","arguments":{"zone":"UTC"}}`,
+			expectedResourceID: "clock-tick",
+			expectedArguments:  map[string]interface{}{"zone": "UTC"},
+		},
+		{
+			name:   "events/subscribe with name, arguments and delivery",
+			method: "events/subscribe",
+			params: `{"name":"clock-tick","arguments":{"zone":"UTC"},` +
+				`"delivery":{"mode":"webhook","url":"https://hook.example","secret":"s3cr3t"}}`,
+			expectedResourceID: "clock-tick",
+			expectedArguments:  map[string]interface{}{"zone": "UTC"},
+		},
+		{
+			name:               "events/unsubscribe with name and arguments",
+			method:             "events/unsubscribe",
+			params:             `{"name":"clock-tick","arguments":{"zone":"UTC"}}`,
+			expectedResourceID: "clock-tick",
+			expectedArguments:  map[string]interface{}{"zone": "UTC"},
+		},
+		{
+			name:               "events/poll without name",
+			method:             "events/poll",
+			params:             `{"arguments":{"zone":"UTC"}}`,
+			expectedResourceID: "",
+			expectedArguments:  map[string]interface{}{"zone": "UTC"},
+		},
+		{
+			name:               "events/stream with non-string name",
+			method:             "events/stream",
+			params:             `{"name":42}`,
+			expectedResourceID: "",
+			expectedArguments:  nil,
+		},
+		{
+			name:               "events/subscribe with object name",
+			method:             "events/subscribe",
+			params:             `{"name":{"value":"clock-tick"}}`,
+			expectedResourceID: "",
+			expectedArguments:  nil,
+		},
+		{
+			name:               "events/unsubscribe with non-object arguments",
+			method:             "events/unsubscribe",
+			params:             `{"name":"clock-tick","arguments":"zone=UTC"}`,
+			expectedResourceID: "clock-tick",
+			expectedArguments:  nil,
+		},
+		{
+			name:               "events/list with cursor",
+			method:             "events/list",
+			params:             `{"cursor":"page-2"}`,
+			expectedResourceID: "page-2",
+			expectedArguments:  nil,
+		},
+		{
+			name:               "events/list ignores a name member",
+			method:             "events/list",
+			params:             `{"name":"clock-tick","arguments":{"zone":"UTC"}}`,
+			expectedResourceID: "",
+			expectedArguments:  nil,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			var params json.RawMessage
+			var params map[string]any
 			if tt.params != "" {
-				params = json.RawMessage(tt.params)
+				require.NoError(t, json.Unmarshal([]byte(tt.params), &params))
 			}
 
 			resourceID, arguments, meta := extractResourceAndArguments(tt.method, params)
@@ -904,27 +1311,10 @@ func TestConvenienceFunctions(t *testing.T) {
 	resourceID := GetMCPResourceID(ctx)
 	assert.Equal(t, "weather", resourceID)
 
-	// Test GetMCPArguments
-	arguments := GetMCPArguments(ctx)
-	expected := map[string]interface{}{
-		"location": "NYC",
-	}
-	assert.Equal(t, expected, arguments)
-
-	// Test GetMCPMeta
-	meta := GetMCPMeta(ctx)
-	expectedMeta := map[string]interface{}{
-		"progressToken": "abc123",
-		"traceparent":   "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-	}
-	assert.Equal(t, expectedMeta, meta)
-
 	// Test with empty context
 	emptyCtx := context.Background()
 	assert.Equal(t, "", GetMCPMethod(emptyCtx))
 	assert.Equal(t, "", GetMCPResourceID(emptyCtx))
-	assert.Nil(t, GetMCPArguments(emptyCtx))
-	assert.Nil(t, GetMCPMeta(emptyCtx))
 }
 
 func TestMetaFieldParsing(t *testing.T) {
@@ -1111,14 +1501,6 @@ func TestMetaFieldParsing(t *testing.T) {
 			} else {
 				assert.Equal(t, tt.expectedMeta, parsed.Meta)
 			}
-
-			// Also test the convenience function
-			meta := GetMCPMeta(capturedCtx)
-			if tt.expectedMeta == nil {
-				assert.Nil(t, meta)
-			} else {
-				assert.Equal(t, tt.expectedMeta, meta)
-			}
 		})
 	}
 }
@@ -1234,9 +1616,6 @@ func TestModernMetaParsing(t *testing.T) {
 			require.NotNil(t, parsed)
 			assert.Equal(t, tt.expectedClientInfo, parsed.ClientInfo)
 			assert.Equal(t, tt.expectedProtocolVersion, parsed.ProtocolVersion)
-
-			assert.Equal(t, tt.expectedClientInfo, GetMCPClientInfo(capturedCtx))
-			assert.Equal(t, tt.expectedProtocolVersion, GetMCPProtocolVersion(capturedCtx))
 		})
 	}
 }
@@ -1357,14 +1736,21 @@ func TestShouldParseMCPRequest(t *testing.T) {
 			method:      "POST",
 			path:        "/messages",
 			contentType: "text/plain",
-			expected:    false,
+			expected:    true,
 		},
 		{
 			name:        "POST to SSE endpoint",
 			method:      "POST",
 			path:        "/sse",
 			contentType: "application/json",
-			expected:    false,
+			expected:    true,
+		},
+		{
+			name:        "POST to SSE suffix endpoint",
+			method:      "POST",
+			path:        "/x/sse",
+			contentType: "application/json",
+			expected:    true,
 		},
 		{
 			name:        "POST to non-MCP path - now parsed",
@@ -1415,35 +1801,37 @@ func TestShouldParseMCPRequest(t *testing.T) {
 	}
 }
 
-func TestParseMCPRequestWithInvalidJSON(t *testing.T) {
+func TestParsingAndRepublishingResponses(t *testing.T) {
 	t.Parallel()
-	tests := []struct {
+
+	for _, tt := range []struct {
 		name string
 		body string
 	}{
-		{
-			name: "empty body",
-			body: "",
-		},
-		{
-			name: "invalid JSON",
-			body: "not json",
-		},
-		{
-			name: "JSON-RPC response instead of request",
-			body: `{"jsonrpc":"2.0","id":1,"result":{"success":true}}`,
-		},
-		{
-			name: "JSON-RPC error instead of request",
-			body: `{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"error"}}`,
-		},
-	}
-
-	for _, tt := range tests {
+		{name: "result", body: `{"jsonrpc":"2.0","id":1,"result":{}}`},
+		{name: "error", body: `{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"error"}}`},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			result := parseMCPRequest([]byte(tt.body))
-			assert.Nil(t, result)
+			holder := &ParsedRequestHolder{}
+			req := httptest.NewRequest(http.MethodPost, "/messages", strings.NewReader(tt.body))
+			req = req.WithContext(WithParsedRequestHolder(req.Context(), holder))
+			handler := ParsingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Nil(t, GetParsedMCPRequest(r.Context()))
+				forwarded, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				assert.Equal(t, tt.body, string(forwarded))
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusNoContent, rec.Code)
+			assert.Nil(t, holder.Parsed)
+
+			republished, err := RepublishParsedMCPRequest(req, []byte(tt.body))
+			require.EqualError(t, err, "republished body is not a valid JSON-RPC request")
+			assert.Nil(t, republished)
+			assert.Nil(t, holder.Parsed)
 		})
 	}
 }
@@ -1510,14 +1898,9 @@ func TestParsingMiddlewareErrorHandling(t *testing.T) {
 			body:         bytes.NewBufferString(`{"invalid json`),
 			expectParsed: false,
 		},
-		{
-			name:         "JSON array instead of object",
-			method:       "POST",
-			path:         "/messages",
-			contentType:  "application/json",
-			body:         bytes.NewBufferString(`[{"jsonrpc":"2.0"}]`),
-			expectParsed: false,
-		},
+		// A top-level JSON array is a JSON-RPC batch; ParsingMiddleware rejects
+		// it outright (see TestParsingMiddlewareRejectsBatch) rather than passing
+		// it through, so it is deliberately not exercised here.
 	}
 
 	for _, tt := range tests {
@@ -1541,13 +1924,8 @@ func TestParsingMiddlewareErrorHandling(t *testing.T) {
 			// Execute the middleware
 			middleware.ServeHTTP(w, req)
 
-			// Check if parsing occurred as expected
-			parsed := GetParsedMCPRequest(capturedCtx)
-			if tt.expectParsed {
-				assert.NotNil(t, parsed)
-			} else {
-				assert.Nil(t, parsed)
-			}
+			assert.Nil(t, capturedCtx, "invalid bodies must not reach the handler")
+			assert.Equal(t, http.StatusBadRequest, w.Code)
 		})
 	}
 }
@@ -1599,32 +1977,6 @@ func TestExtractResourceAndArgumentsNilParams(t *testing.T) {
 	}
 }
 
-func TestParsingMiddlewareWithBatchRequests(t *testing.T) {
-	t.Parallel()
-	// Test batch JSON-RPC requests (currently not supported but should not crash)
-	batchBody := `[
-		{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tool1"}},
-		{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tool2"}}
-	]`
-
-	var capturedCtx context.Context
-	testHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedCtx = r.Context()
-		w.WriteHeader(http.StatusOK)
-	})
-
-	middleware := ParsingMiddleware(testHandler)
-	req := httptest.NewRequest("POST", "/messages", bytes.NewBufferString(batchBody))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-
-	middleware.ServeHTTP(w, req)
-
-	// Batch requests should not be parsed (not supported yet)
-	parsed := GetParsedMCPRequest(capturedCtx)
-	assert.Nil(t, parsed)
-}
-
 func TestConvenienceFunctionsWithNilContext(t *testing.T) {
 	t.Parallel()
 	// Test convenience functions with nil parsed request
@@ -1632,7 +1984,6 @@ func TestConvenienceFunctionsWithNilContext(t *testing.T) {
 
 	assert.Equal(t, "", GetMCPMethod(ctx))
 	assert.Equal(t, "", GetMCPResourceID(ctx))
-	assert.Nil(t, GetMCPArguments(ctx))
 }
 
 func TestHandlerFunctionsEdgeCases(t *testing.T) {
@@ -1830,4 +2181,166 @@ func TestParsingMiddlewareIntegration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRepublishParsedMCPRequest(t *testing.T) {
+	t.Parallel()
+
+	const oldBody = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"old-tool","arguments":{"a":1}}}`
+	const newParams = `{"name": "new-tool", "arguments":{"b":2}}`
+	const newBody = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":` + newParams + `}`
+
+	tests := []struct {
+		name          string
+		body          []byte
+		expectErr     bool
+		expectBatch   bool
+		expectNilReq  bool
+		checkResponse func(t *testing.T, req *http.Request, err error)
+	}{
+		{
+			name: "happy re-parse reflects new body",
+			body: []byte(newBody),
+			checkResponse: func(t *testing.T, req *http.Request, err error) {
+				t.Helper()
+				require.NoError(t, err)
+				parsed := GetParsedMCPRequest(req.Context())
+				require.NotNil(t, parsed)
+				assert.Equal(t, "tools/call", parsed.Method)
+				assert.Equal(t, "new-tool", parsed.ResourceID)
+				assert.Equal(t, map[string]interface{}{"b": float64(2)}, parsed.Arguments)
+				assert.Equal(t, json.RawMessage(newParams), parsed.Params)
+				assert.Equal(t, int64(2), parsed.ID)
+				assert.False(t, parsed.IsBatch)
+			},
+		},
+		{
+			name:        "batch body rejected before parsing",
+			body:        []byte(`[{"jsonrpc":"2.0","method":"tools/call","id":1}]`),
+			expectErr:   true,
+			expectBatch: true,
+		},
+		{
+			name:        "whitespace-prefixed batch still detected",
+			body:        []byte(" \t[{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":1}]"),
+			expectErr:   true,
+			expectBatch: true,
+		},
+		{
+			name:      "result without ID is rejected",
+			body:      []byte(`{"jsonrpc":"2.0","result":{}}`),
+			expectErr: true,
+		},
+		{
+			name:      "empty object is not a request",
+			body:      []byte(`{}`),
+			expectErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			req := httptest.NewRequest(http.MethodPost, "/messages", bytes.NewBufferString(oldBody))
+			req.Header.Set("Content-Type", "application/json")
+			var capturedOldCtx context.Context
+			testHandler := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				capturedOldCtx = r.Context()
+			})
+			ParsingMiddleware(testHandler).ServeHTTP(httptest.NewRecorder(), req)
+			require.NotNil(t, GetParsedMCPRequest(capturedOldCtx), "precondition: old body must have parsed")
+			req = req.WithContext(capturedOldCtx)
+
+			republished, err := RepublishParsedMCPRequest(req, tt.body)
+
+			if tt.expectErr {
+				require.Error(t, err)
+				assert.Nil(t, republished)
+				if tt.expectBatch {
+					var batchErr *BatchUnsupportedError
+					assert.ErrorAs(t, err, &batchErr)
+				}
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, republished)
+			if tt.checkResponse != nil {
+				tt.checkResponse(t, republished, err)
+			}
+
+			// The original request's context must still yield the OLD parse:
+			// RepublishParsedMCPRequest must not mutate the caller's request.
+			oldParsed := GetParsedMCPRequest(req.Context())
+			require.NotNil(t, oldParsed)
+			assert.Equal(t, "old-tool", oldParsed.ResourceID)
+		})
+	}
+}
+
+func TestRepublishParsedMCPRequestRejectsAmbiguousBody(t *testing.T) {
+	t.Parallel()
+
+	req := httptest.NewRequest(http.MethodPost, "/messages", nil)
+	for _, body := range [][]byte{
+		[]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed","Name":"denied"}}`),
+		[]byte("\xEF\xBB\xBF" + `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed","Name":"denied"}}`),
+		[]byte(`{"padding":1e1000,"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed","Name":"denied"}}`),
+		[]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed","Name":"denied"},"padding":1e1000}`),
+	} {
+		republished, err := RepublishParsedMCPRequest(req, body)
+
+		require.Error(t, err)
+		assert.Nil(t, republished)
+		var coded CodedError
+		require.ErrorAs(t, err, &coded)
+		assert.Equal(t, CodeInvalidRequest, coded.Code())
+		assert.Equal(t, "Invalid Request", err.Error())
+		assert.Empty(t, coded.Data())
+	}
+}
+
+func TestRepublishParsedMCPRequestHeaders(t *testing.T) {
+	t.Parallel()
+
+	req := httptest.NewRequest(http.MethodPost, "/messages", bytes.NewBufferString(""))
+	req.Header.Set("Mcp-Method", "tools/call")
+	req.Header.Set("Mcp-Name", "some-tool")
+
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"weather"}}`)
+	republished, err := RepublishParsedMCPRequest(req, body)
+	require.NoError(t, err)
+
+	parsed := GetParsedMCPRequest(republished.Context())
+	require.NotNil(t, parsed)
+	assert.Equal(t, "tools/call", parsed.MCPMethodHeader)
+	assert.Equal(t, "some-tool", parsed.MCPNameHeader)
+}
+
+func TestRepublishParsedMCPRequestHolder(t *testing.T) {
+	t.Parallel()
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"weather"}}`)
+
+	t.Run("holder present is refreshed", func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest(http.MethodPost, "/messages", bytes.NewBufferString(""))
+		holder := &ParsedRequestHolder{}
+		req = req.WithContext(WithParsedRequestHolder(req.Context(), holder))
+
+		republished, err := RepublishParsedMCPRequest(req, body)
+		require.NoError(t, err)
+		require.NotNil(t, republished)
+		require.NotNil(t, holder.Parsed)
+		assert.Equal(t, "weather", holder.Parsed.ResourceID)
+	})
+
+	t.Run("holder absent does not panic", func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest(http.MethodPost, "/messages", bytes.NewBufferString(""))
+
+		republished, err := RepublishParsedMCPRequest(req, body)
+		require.NoError(t, err)
+		require.NotNil(t, republished)
+	})
 }

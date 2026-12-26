@@ -11,9 +11,61 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
+
+	"github.com/go-jose/go-jose/v4"
 )
+
+// registrationErrorCodePattern bounds the RFC 7591 / RFC 6749 JSON "error"
+// code exposed on RegistrationError.ErrorCode to safe lowercase ASCII tokens.
+var registrationErrorCodePattern = regexp.MustCompile(`^[a-z_]{1,40}$`)
+
+// RegistrationError is returned by RegisterClientDynamically when the
+// registration endpoint responds with an HTTP status other than 200 OK or
+// 201 Created.
+//
+// Callers inspecting the failure via errors.As can read StatusCode, ErrorCode,
+// and Unsupported safely without inspecting raw upstream response bodies.
+// ErrorCode is populated only when the response body is a JSON object whose
+// "error" member matches ^[a-z_]{1,40}$; raw response bodies and
+// error_description values are never stored on exported fields.
+//
+// Note on Error(): to preserve backward compatibility with existing operator
+// diagnostic messages, Error() intentionally includes the capped (up to 8 KiB)
+// raw upstream response body — unlike the client probes in pkg/auth/dcr, which
+// omit upstream bodies from returned errors. Callers that log to untrusted
+// sinks or surface errors to end users / UIs MUST NOT render Error() verbatim;
+// extract *RegistrationError via errors.As and format from StatusCode,
+// ErrorCode, and Unsupported instead.
+type RegistrationError struct {
+	// StatusCode is the HTTP status code returned by the registration endpoint.
+	StatusCode int
+	// ErrorCode is the sanitized RFC 7591 / RFC 6749 JSON "error" field
+	// (matching ^[a-z_]{1,40}$), empty if absent, non-JSON, or invalid.
+	ErrorCode string
+	// Unsupported is true for HTTP 404, 405, and 501, indicating that RFC 7591
+	// Dynamic Client Registration is not supported by the provider.
+	Unsupported bool
+
+	detail string
+}
+
+// Error implements the error interface.
+func (e *RegistrationError) Error() string {
+	detail := e.detail
+	if detail == "" {
+		detail = e.ErrorCode
+	}
+	if e.Unsupported {
+		return fmt.Sprintf(
+			"the provider does not support RFC 7591 Dynamic Client Registration (HTTP %d); "+
+				"configure client credentials out of band. Error details: %s",
+			e.StatusCode, detail)
+	}
+	return fmt.Sprintf("dynamic client registration failed with status %d: %s", e.StatusCode, detail)
+}
 
 // ToolHiveMCPClientName is the name advertised in dynamic client registration requests.
 const ToolHiveMCPClientName = "ToolHive MCP Client"
@@ -29,11 +81,55 @@ type DynamicClientRegistrationRequest struct {
 	GrantTypes              []string  `json:"grant_types,omitempty"`
 	ResponseTypes           []string  `json:"response_types,omitempty"`
 	Scopes                  ScopeList `json:"scope,omitempty"`
+	// JWKS is the inline public key set used by private_key_jwt clients.
+	JWKS                        *jose.JSONWebKeySet `json:"jwks,omitempty"`
+	JWKSURI                     string              `json:"jwks_uri,omitempty"`
+	TokenEndpointAuthSigningAlg string              `json:"token_endpoint_auth_signing_alg,omitempty"`
 
 	// SoftwareID is the RFC 7591 Section 2 "software_id": a unique identifier
 	// for the client software. Optional; servers may capture it for audit
 	// or telemetry but it is not required to register.
 	SoftwareID string `json:"software_id,omitempty"`
+}
+
+// MaxInlineJWKSSize is the largest inline "jwks" member, in bytes, that a
+// registration request may carry. It fits ten 8192-bit RSA public keys, the
+// most a private_key_jwt registration accepts, with room for kid, use and alg,
+// or a few keys that each carry an x5c certificate chain. The size counts any
+// x5c chain, but the auth server does not keep the chain: a registered client
+// stores only each key, kid, alg and use.
+const MaxInlineJWKSSize = 32 * 1024
+
+// ErrInlineJWKSTooLarge is returned when a registration request's inline
+// "jwks" exceeds MaxInlineJWKSSize.
+var ErrInlineJWKSTooLarge = fmt.Errorf("jwks exceeds %d bytes", MaxInlineJWKSSize)
+
+// UnmarshalJSON decodes the request, accepting trailing "=" padding in the
+// base64url members of an inline "jwks" as go-jose v3 did. It is the inbound
+// registration path's only use; the field type is unchanged so the outbound
+// client is unaffected.
+func (r *DynamicClientRegistrationRequest) UnmarshalJSON(data []byte) error {
+	type plain DynamicClientRegistrationRequest
+	aux := struct {
+		*plain
+		JWKS json.RawMessage `json:"jwks,omitempty"`
+	}{plain: (*plain)(r)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	r.JWKS = nil
+	if len(aux.JWKS) == 0 || string(aux.JWKS) == "null" {
+		return nil
+	}
+	if len(aux.JWKS) > MaxInlineJWKSSize {
+		return ErrInlineJWKSTooLarge
+	}
+	jwks, err := UnmarshalJWKS(aux.JWKS)
+	if err != nil {
+		return err
+	}
+	r.JWKS = jwks
+	return nil
 }
 
 // ScopeList represents the "scope" field in both dynamic client registration requests and responses.
@@ -122,24 +218,30 @@ type DynamicClientRegistrationResponse struct {
 	ClientSecret string `json:"client_secret,omitempty"` //nolint:gosec // G117: field legitimately holds sensitive data
 
 	// Optional fields that may be returned
-	ClientIDIssuedAt        int64  `json:"client_id_issued_at,omitempty"`
-	ClientSecretExpiresAt   int64  `json:"client_secret_expires_at,omitempty"`
+	ClientIDIssuedAt int64 `json:"client_id_issued_at,omitempty"`
+	// ClientSecretExpiresAt is a pointer so the key is present (with value 0,
+	// "does not expire") exactly when client_secret is issued and absent
+	// otherwise: RFC 7591 §3.2.1 requires the key on any response carrying a
+	// secret, and 0 is the value this server legitimately returns for a
+	// confidential client — an int64 with omitempty would silently drop
+	// exactly that case, while a plain int64 would emit the key on public
+	// registrations that carry no secret.
+	ClientSecretExpiresAt   *int64 `json:"client_secret_expires_at,omitempty"`
 	RegistrationAccessToken string `json:"registration_access_token,omitempty"`
 	RegistrationClientURI   string `json:"registration_client_uri,omitempty"`
 
-	// Echo back the essential request fields. RFC 7591 §3.2.1 requires the
-	// AS to return redirect_uris, token_endpoint_auth_method, grant_types,
-	// and response_types in every successful registration response, so
-	// those four are emitted unconditionally (no omitempty) — a partial
-	// response built by a future code path that skips ValidateDCRRequest
-	// would still produce a spec-conformant key set, even if the values
-	// are empty.
-	ClientName              string    `json:"client_name,omitempty"`
-	RedirectURIs            []string  `json:"redirect_uris"`
-	TokenEndpointAuthMethod string    `json:"token_endpoint_auth_method"`
-	GrantTypes              []string  `json:"grant_types"`
-	ResponseTypes           []string  `json:"response_types"`
-	Scopes                  ScopeList `json:"scope,omitempty"`
+	// Echo back the essential request fields. response_types is omitted for
+	// private_key_jwt registrations because they support no response types;
+	// RFC 7591 has no wire encoding for that zero-element set.
+	ClientName                  string              `json:"client_name,omitempty"`
+	RedirectURIs                []string            `json:"redirect_uris"`
+	TokenEndpointAuthMethod     string              `json:"token_endpoint_auth_method"`
+	GrantTypes                  []string            `json:"grant_types"`
+	ResponseTypes               []string            `json:"response_types,omitempty"`
+	Scopes                      ScopeList           `json:"scope,omitempty"`
+	JWKS                        *jose.JSONWebKeySet `json:"jwks,omitempty"`
+	JWKSURI                     string              `json:"jwks_uri,omitempty"`
+	TokenEndpointAuthSigningAlg string              `json:"token_endpoint_auth_signing_alg,omitempty"`
 }
 
 // RegisterClientDynamically performs RFC 7591 Dynamic Client Registration against
@@ -292,6 +394,9 @@ func NewDefaultDCRClient() *http.Client {
 		Transport: &http.Transport{
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: 10 * time.Second,
+			IdleConnTimeout:       idleConnTimeout,
+			MaxIdleConns:          maxIdleConns,
+			MaxIdleConnsPerHost:   maxIdleConnsPerHost,
 		},
 	}
 }
@@ -331,16 +436,16 @@ func handleHTTPResponse(resp *http.Response) (*DynamicClientRegistrationResponse
 		//   - 404 Not Found: endpoint doesn't exist
 		//   - 405 Method Not Allowed: endpoint exists but POST not allowed
 		//   - 501 Not Implemented: DCR feature not implemented
-		if resp.StatusCode == http.StatusNotFound ||
+		unsupported := resp.StatusCode == http.StatusNotFound ||
 			resp.StatusCode == http.StatusMethodNotAllowed ||
-			resp.StatusCode == http.StatusNotImplemented {
-			return nil, fmt.Errorf(
-				"the provider does not support RFC 7591 Dynamic Client Registration (HTTP %d); "+
-					"configure client credentials out of band. Error details: %s",
-				resp.StatusCode, string(errorBody))
-		}
+			resp.StatusCode == http.StatusNotImplemented
 
-		return nil, fmt.Errorf("dynamic client registration failed with status %d: %s", resp.StatusCode, string(errorBody))
+		return nil, &RegistrationError{
+			StatusCode:  resp.StatusCode,
+			ErrorCode:   parseRegistrationErrorCode(errorBody),
+			Unsupported: unsupported,
+			detail:      string(errorBody),
+		}
 	}
 
 	// Check content type; drain before returning to allow TCP connection reuse.
@@ -367,4 +472,19 @@ func handleHTTPResponse(resp *http.Response) (*DynamicClientRegistrationResponse
 	}
 
 	return &response, nil
+}
+
+// parseRegistrationErrorCode extracts the RFC 7591 / RFC 6749 JSON "error"
+// field from body and returns it only if it matches registrationErrorCodePattern.
+func parseRegistrationErrorCode(body []byte) string {
+	var errResp struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &errResp) != nil {
+		return ""
+	}
+	if !registrationErrorCodePattern.MatchString(errResp.Error) {
+		return ""
+	}
+	return errResp.Error
 }

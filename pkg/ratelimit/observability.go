@@ -15,6 +15,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/stacklok/toolhive/pkg/telemetry"
 )
@@ -24,6 +25,7 @@ const (
 
 	rateLimitDecisionAllowed  = "allowed"
 	rateLimitDecisionRejected = "rejected"
+	rateLimitRejectedByNone   = "none"
 
 	rateLimitScopeShared  = "shared"
 	rateLimitScopePerUser = "per_user"
@@ -43,6 +45,7 @@ type rateLimitTelemetry struct {
 
 	decisions    metric.Int64Counter
 	redisErrors  metric.Int64Counter
+	failOpen     metric.Int64Counter
 	checkLatency metric.Float64Histogram
 }
 
@@ -73,6 +76,14 @@ func newRateLimitTelemetry(
 		return nil, fmt.Errorf("create Redis error counter: %w", err)
 	}
 
+	failOpen, err := meter.Int64Counter(
+		"toolhive_rate_limit_fail_open",
+		metric.WithDescription("Total number of rate limit checks allowed after an enforcement error"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create fail-open counter: %w", err)
+	}
+
 	checkLatency, err := meter.Float64Histogram(
 		"toolhive_rate_limit_check_latency",
 		metric.WithDescription("Duration of Redis Lua rate limit checks in seconds"),
@@ -88,6 +99,7 @@ func newRateLimitTelemetry(
 		serverName:   serverName,
 		decisions:    decisions,
 		redisErrors:  redisErrors,
+		failOpen:     failOpen,
 		checkLatency: checkLatency,
 	}, nil
 }
@@ -109,13 +121,19 @@ func (t *rateLimitTelemetry) recordRejected(ctx context.Context, check limitChec
 }
 
 func (t *rateLimitTelemetry) recordDecision(ctx context.Context, decision string, check limitCheck) {
-	t.decisions.Add(ctx, 1, metric.WithAttributes(
+	attrs := []attribute.KeyValue{
 		attribute.String("namespace", t.namespace),
 		attribute.String("server", t.serverName),
 		attribute.String("decision", decision),
 		attribute.String("scope", check.scope),
 		attribute.String("operation_type", check.operationType),
-	))
+	}
+	// Only tool-scoped checks carry a tool name. Emitting it blank for server-scoped
+	// decisions would add a label to every series for no information.
+	if check.toolName != "" {
+		attrs = append(attrs, attribute.String("tool_name", check.toolName))
+	}
+	t.decisions.Add(ctx, 1, metric.WithAttributes(attrs...))
 }
 
 func (t *rateLimitTelemetry) recordRedisError(ctx context.Context, err error) {
@@ -129,6 +147,16 @@ func (t *rateLimitTelemetry) recordRedisError(ctx context.Context, err error) {
 	))
 }
 
+func (t *rateLimitTelemetry) recordFailOpen(ctx context.Context) {
+	if t == nil {
+		return
+	}
+	t.failOpen.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("namespace", t.namespace),
+		attribute.String("server", t.serverName),
+	))
+}
+
 func (t *rateLimitTelemetry) recordCheckLatency(ctx context.Context, duration time.Duration) {
 	if t == nil {
 		return
@@ -137,6 +165,34 @@ func (t *rateLimitTelemetry) recordCheckLatency(ctx context.Context, duration ti
 		attribute.String("namespace", t.namespace),
 		attribute.String("server", t.serverName),
 	))
+}
+
+// recordRateLimitSpanAttribution records who the request belonged to and which tool it
+// targeted. This lives on the span rather than on toolhive_rate_limit_decisions_total
+// because user identity is unbounded: as a metric attribute it would create one time
+// series per caller per bucket. On a span it costs nothing and answers "which user is
+// being throttled", which the counter alone cannot. Callers must pass only a toolName
+// that has a configured bucket, since the value is otherwise client-controlled.
+func recordRateLimitSpanAttribution(ctx context.Context, toolName, userID string) {
+	attrs := make([]attribute.KeyValue, 0, 2)
+	if toolName != "" {
+		attrs = append(attrs, attribute.String("rate_limit.tool_name", toolName))
+	}
+	if userID != "" {
+		attrs = append(attrs, attribute.String("rate_limit.user_id", userID))
+	}
+	if len(attrs) == 0 {
+		return
+	}
+	trace.SpanFromContext(ctx).SetAttributes(attrs...)
+}
+
+func recordRateLimitSpanOutcome(ctx context.Context, decision, rejectedBy string, failOpen bool) {
+	trace.SpanFromContext(ctx).SetAttributes(
+		attribute.String("rate_limit.decision", decision),
+		attribute.String("rate_limit.rejected_by", rejectedBy),
+		attribute.Bool("rate_limit.fail_open", failOpen),
+	)
 }
 
 func classifyRedisError(err error) string {

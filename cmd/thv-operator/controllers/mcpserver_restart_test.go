@@ -21,6 +21,7 @@ import (
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	"github.com/stacklok/toolhive/cmd/thv-operator/internal/testutil"
+	ctrlutil "github.com/stacklok/toolhive/cmd/thv-operator/pkg/controllerutil"
 	"github.com/stacklok/toolhive/pkg/container/kubernetes"
 )
 
@@ -36,6 +37,7 @@ func setupRestartTest(t *testing.T) *restartTestContext {
 	name := "test-server"
 	namespace := "default"
 	mcpServer := createTestMCPServer(name, namespace)
+	mcpServer.UID = "test-server-uid"
 	testScheme := testutil.NewScheme(t)
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(testScheme).
@@ -55,8 +57,9 @@ func (tc *restartTestContext) createDeployment() {
 	tc.t.Helper()
 	deployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      tc.mcpServer.Name,
-			Namespace: tc.mcpServer.Namespace,
+			Name:            tc.mcpServer.Name,
+			Namespace:       tc.mcpServer.Namespace,
+			OwnerReferences: controlledBy(tc.mcpServer, "MCPServer"),
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: int32Ptr(1),
@@ -426,8 +429,9 @@ func TestPerformRollingRestart_Success(t *testing.T) {
 	// Create deployment without pod template annotations
 	deployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      tc.mcpServer.Name,
-			Namespace: tc.mcpServer.Namespace,
+			Name:            tc.mcpServer.Name,
+			Namespace:       tc.mcpServer.Namespace,
+			OwnerReferences: controlledBy(tc.mcpServer, "MCPServer"),
 		},
 		Spec: appsv1.DeploymentSpec{
 			Template: corev1.PodTemplateSpec{
@@ -453,8 +457,9 @@ func TestPerformRollingRestart_ExistingAnnotations(t *testing.T) {
 	// Create deployment with existing pod template annotations
 	deployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      tc.mcpServer.Name,
-			Namespace: tc.mcpServer.Namespace,
+			Name:            tc.mcpServer.Name,
+			Namespace:       tc.mcpServer.Namespace,
+			OwnerReferences: controlledBy(tc.mcpServer, "MCPServer"),
 		},
 		Spec: appsv1.DeploymentSpec{
 			Template: corev1.PodTemplateSpec{
@@ -758,4 +763,29 @@ func (m *mockFailingClient) Delete(ctx context.Context, obj client.Object, opts 
 		return fmt.Errorf("mock error: Delete operation failed")
 	}
 	return m.Client.Delete(ctx, obj, opts...)
+}
+
+func TestMCPServerDeploymentNeedsUpdate_KubectlRestartedAtIsNotDrift(t *testing.T) {
+	t.Parallel()
+	tc := setupRestartTest(t)
+	deployment, err := tc.reconciler.deploymentForMCPServer(t.Context(), tc.mcpServer, "test-checksum")
+	require.NoError(t, err)
+	require.NotNil(t, deployment)
+
+	assert.False(t, tc.reconciler.deploymentNeedsUpdate(t.Context(), deployment, tc.mcpServer, "test-checksum"),
+		"freshly built deployment must not report drift")
+
+	if deployment.Spec.Template.Annotations == nil {
+		deployment.Spec.Template.Annotations = map[string]string{}
+	}
+	deployment.Spec.Template.Annotations[ctrlutil.KubectlRestartedAtAnnotation] = "2026-08-19T06:00:00Z"
+	assert.False(t, tc.reconciler.deploymentNeedsUpdate(t.Context(), deployment, tc.mcpServer, "test-checksum"),
+		"kubectl.kubernetes.io/restartedAt on the live template is not drift")
+
+	if deployment.Spec.Template.Labels == nil {
+		deployment.Spec.Template.Labels = map[string]string{}
+	}
+	deployment.Spec.Template.Labels["stale-extra"] = "1"
+	assert.True(t, tc.reconciler.deploymentNeedsUpdate(t.Context(), deployment, tc.mcpServer, "test-checksum"),
+		"extra live pod-template labels remain drift")
 }

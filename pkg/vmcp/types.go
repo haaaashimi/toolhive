@@ -9,6 +9,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/stacklok/toolhive/pkg/mcp"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
 
@@ -103,6 +104,10 @@ type BackendTarget struct {
 	// applied by the vMCP client to every outbound request targeting this backend
 	// (list, call, health-check). Nil when no headers are configured.
 	HeaderForward *HeaderForwardConfig
+
+	// ListExclusions names the list kinds vMCP must not request from this
+	// backend. The zero value excludes nothing. See ListExclusions.
+	ListExclusions ListExclusions
 
 	// Metadata stores additional backend-specific information.
 	Metadata map[string]string
@@ -227,16 +232,23 @@ const (
 	ConditionTypeBackendsDiscovered = "BackendsDiscovered"
 	ConditionTypeReady              = "Ready"
 	ConditionTypeAuthConfigured     = "AuthConfigured"
+	// ConditionTypeUpstreamDiscoveryFailed is True while an optional upstream
+	// identity provider of the embedded auth server is unavailable because its
+	// discovery failed at startup. It is reported only when optional upstreams
+	// are configured.
+	ConditionTypeUpstreamDiscoveryFailed = "UpstreamDiscoveryFailed"
 )
 
 // Reason constants for condition reasons.
 const (
-	ReasonBackendDiscoverySucceeded = "BackendDiscoverySucceeded"
-	ReasonBackendDiscoveryFailed    = "BackendDiscoveryFailed"
-	ReasonServerReady               = "ServerReady"
-	ReasonServerStarting            = "ServerStarting"
-	ReasonServerDegraded            = "ServerDegraded"
-	ReasonServerFailed              = "ServerFailed"
+	ReasonBackendDiscoverySucceeded  = "BackendDiscoverySucceeded"
+	ReasonBackendDiscoveryFailed     = "BackendDiscoveryFailed"
+	ReasonServerReady                = "ServerReady"
+	ReasonServerStarting             = "ServerStarting"
+	ReasonServerDegraded             = "ServerDegraded"
+	ReasonServerFailed               = "ServerFailed"
+	ReasonUpstreamDiscoveryFailed    = "UpstreamDiscoveryFailed"
+	ReasonUpstreamDiscoverySucceeded = "UpstreamDiscoverySucceeded"
 )
 
 // DiscoveredBackend represents a backend server discovered by vMCP runtime.
@@ -255,7 +267,9 @@ type DiscoveredBackend struct {
 	// +optional
 	Status string `json:"status,omitempty"`
 
-	// AuthConfigRef is the name of the discovered MCPExternalAuthConfig (if any)
+	// AuthConfigRef is the name of the MCPExternalAuthConfig the backend's
+	// workload references, when that is the auth in use. It is empty when
+	// outgoingAuth config (a backends entry or the default) supplies the auth.
 	// +optional
 	AuthConfigRef string `json:"authConfigRef,omitempty"`
 
@@ -286,6 +300,11 @@ type DiscoveredBackend struct {
 	// Resets to 0 when the backend becomes healthy again.
 	// +optional
 	ConsecutiveFailures int `json:"consecutiveFailures,omitempty"`
+
+	// MCPRevision is the backend's negotiated MCP protocol revision
+	// ("2026-07-28" or "2025-11-25"). Empty when the backend has not been probed.
+	// +optional
+	MCPRevision string `json:"mcpRevision,omitempty"`
 }
 
 // DeepCopyInto copies the receiver into out. Required for Kubernetes CRD types.
@@ -353,7 +372,8 @@ type Backend struct {
 
 	// AuthConfigRef is the name of the MCPExternalAuthConfig resource (if any).
 	// This field is populated during backend discovery and is useful for
-	// debugging and status reporting.
+	// debugging and status reporting. OutgoingAuthConfig.ApplyToBackend clears
+	// it when config-based auth replaces the workload's auth.
 	// +optional
 	AuthConfigRef string
 
@@ -362,14 +382,59 @@ type Backend struct {
 	// spec.headerForward. Nil when the entry has no header forwarding configured.
 	HeaderForward *HeaderForwardConfig
 
+	// ListExclusions names the list kinds vMCP must not request from this
+	// backend. The zero value excludes nothing. See ListExclusions.
+	ListExclusions ListExclusions
+
 	// Metadata stores additional backend information.
 	Metadata map[string]string
+}
+
+// ListExclusions opts individual MCP list kinds out of enumeration for one
+// backend. Each true field stops vMCP from sending the matching list request
+// (tools/list, prompts/list, resources/list, resources/templates/list), so the
+// kind contributes no descriptors and no routes from that backend. The zero
+// value excludes nothing: vMCP lists every kind the backend advertises.
+//
+// The exclusion applies before the outbound request, on every enumeration
+// path: per-request capability listing (Legacy and Modern), persistent Legacy
+// session initialization, and health checks. Protocol negotiation, outbound
+// credentials, and authorization are unaffected.
+//
+// Resources and ResourceTemplates are independent even though both depend on
+// the backend's resources capability.
+//
+// A persistent Legacy session lists capabilities once, when it opens. After an
+// exclusion changes, clients must reconnect already-open sessions to drop list
+// entries discovered before the change. Aggregated capabilities are cached
+// (30 seconds by default), so new requests can see the old view until the
+// cache entry expires or InvalidateCapabilityCache is called. Health probes
+// pick up a change only when the backend list is refreshed through
+// UpdateBackends.
+//
+// A backend that is waiting for the user to connect still shows its sign-in
+// tool when Tools is excluded.
+type ListExclusions struct {
+	// Tools stops vMCP from sending tools/list to the backend.
+	Tools bool
+
+	// Prompts stops vMCP from sending prompts/list to the backend.
+	Prompts bool
+
+	// Resources stops vMCP from sending resources/list to the backend.
+	Resources bool
+
+	// ResourceTemplates stops vMCP from sending resources/templates/list to the backend.
+	ResourceTemplates bool
 }
 
 // Tool represents an MCP tool capability.
 type Tool struct {
 	// Name is the tool name (may conflict with other backends).
 	Name string
+
+	// Title is an optional human-readable display name for the tool (per MCP specification).
+	Title string
 
 	// Description describes what the tool does.
 	Description string
@@ -387,6 +452,36 @@ type Tool struct {
 
 	// BackendID identifies the backend that provides this tool.
 	BackendID string
+
+	// SignIn marks vMCP's own sign-in tool for a backend the caller has not
+	// connected. Set only by vMCP itself, never from backend data. It is
+	// rendered only on list items, under SignInMetaKey. If backend tool _meta
+	// is ever passed through to list items, the com.stacklok.toolhive/ keys
+	// must be stripped from it first.
+	SignIn *SignInMarker
+}
+
+// SignInMetaKey is the list-item _meta key that carries a SignInMarker.
+const SignInMetaKey = mcp.ToolHiveMetaPrefix + "sign_in"
+
+// SignInMarker identifies a sign-in tool and what it signs in to.
+type SignInMarker struct {
+	// Server is the backend ID the tool connects.
+	Server string
+	// Provider is the upstream provider the user must connect.
+	Provider string
+}
+
+// ListMeta returns the _meta a list item for t carries: the SignInMetaKey entry
+// as {"server": ..., "provider": ...}, or nil when t has no SignIn marker.
+func (t Tool) ListMeta() map[string]any {
+	if t.SignIn == nil {
+		return nil
+	}
+	return map[string]any{SignInMetaKey: map[string]any{
+		"server":   t.SignIn.Server,
+		"provider": t.SignIn.Provider,
+	}}
 }
 
 // ToolAnnotations describes behavioral hints for a tool.
@@ -420,6 +515,29 @@ type Resource struct {
 	MimeType string
 
 	// BackendID identifies the backend that provides this resource.
+	BackendID string
+}
+
+// ResourceTemplate represents an MCP resource template capability.
+// Unlike a Resource, whose URI identifies a single concrete resource, a
+// ResourceTemplate declares an RFC 6570 URI template that expands to a family
+// of resource URIs (e.g. "file:///logs/{date}.txt"). Reading an expanded URI is
+// served through the existing resource-read path: the router matches the URI
+// against these templates when the exact-URI lookup misses.
+type ResourceTemplate struct {
+	// URITemplate is the RFC 6570 URI template (should be globally unique).
+	URITemplate string
+
+	// Name is a human-readable name.
+	Name string
+
+	// Description describes the resource template.
+	Description string
+
+	// MimeType is the MIME type shared by resources matching this template (optional).
+	MimeType string
+
+	// BackendID identifies the backend that provides this resource template.
 	BackendID string
 }
 
@@ -517,14 +635,14 @@ type ToolCallResult struct {
 	// This is the array of content items returned by the backend.
 	Content []Content
 
-	// StructuredContent is structured output (preferred for composite tools and workflows).
-	// If the backend MCP server provides StructuredContent, it is used directly.
-	// Otherwise, this is populated by converting the Content array to a map:
-	//   - First text item: key="text"
-	//   - Additional text items: key="text_1", "text_2", etc.
-	//   - Image items: key="image_0", "image_1", etc.
-	// This allows templates to access fields via {{.steps.stepID.output.text}}.
-	// Note: No JSON parsing is performed - backends must provide structured data explicitly.
+	// StructuredContent is structured output, or nil when there is none. For a
+	// backend tool call it is the object the backend sent; it is nil when the
+	// backend sent none or sent a value that is not an object. vMCP never
+	// synthesizes it from Content, because this result is also returned to clients
+	// on pass-through calls. Composite workflows that need a map for templates
+	// build one from Content themselves (conversion.ContentArrayToMap). Results
+	// vMCP produces itself (composite tool output, coded errors, optimizer
+	// find_tool) set their own.
 	StructuredContent map[string]any
 
 	// IsError indicates if the tool call failed.
@@ -534,6 +652,11 @@ type ToolCallResult struct {
 	// This includes progressToken, trace context, and custom backend metadata.
 	// Per MCP specification, this field is optional and may be nil.
 	Meta map[string]any
+
+	// BackendID is the logical backend that served the call, set by the core
+	// after routing. Empty for a composite tool (no single serving backend).
+	// Audit-only: never serialized to the client.
+	BackendID string `json:"-"`
 }
 
 // ResourceContent represents a single resource content item,
@@ -558,10 +681,13 @@ type ResourceReadResult struct {
 	Contents []ResourceContent
 
 	// Meta contains protocol-level metadata from the backend (_meta field).
-	// NOTE: Due to MCP SDK limitations, resources/read handlers cannot forward _meta
-	// because they return []ResourceContents directly, not a result wrapper.
-	// This field is preserved for future SDK improvements but may be nil.
+	// Populated on both the Legacy and Modern client paths; forwarded to the
+	// client by the vMCP Serve handlers (non-reserved keys only).
 	Meta map[string]any
+
+	// BackendID is the logical backend that served the read, set by the core
+	// after routing. Audit-only: never serialized to the client.
+	BackendID string `json:"-"`
 }
 
 // PromptMessage represents a single message in a prompt response,
@@ -588,7 +714,61 @@ type PromptGetResult struct {
 	// This includes progressToken, trace context, and custom backend metadata.
 	// Per MCP specification, this field is optional and may be nil.
 	Meta map[string]any
+
+	// BackendID is the logical backend that served the get, set by the core
+	// after routing. Audit-only: never serialized to the client.
+	BackendID string `json:"-"`
 }
+
+// Completion reference type constants, matching the MCP completion/complete
+// "ref" discriminator values.
+const (
+	// CompletionRefTypePrompt identifies a prompt-argument completion reference.
+	CompletionRefTypePrompt = "ref/prompt"
+	// CompletionRefTypeResource identifies a resource(-template) completion reference.
+	CompletionRefTypeResource = "ref/resource"
+)
+
+// CompletionRef identifies what a completion/complete request is completing:
+// either a prompt argument (Type == CompletionRefTypePrompt, Name set) or a
+// resource-template variable (Type == CompletionRefTypeResource, URI set). It is
+// the domain equivalent of the MCP PromptReference/ResourceReference shapes,
+// following the Anti-Corruption Layer pattern (no mcp-go types cross the core
+// boundary, vmcp anti-pattern #5).
+type CompletionRef struct {
+	// Type is the reference discriminator: CompletionRefTypePrompt or
+	// CompletionRefTypeResource.
+	Type string
+	// Name is the prompt name (set only for CompletionRefTypePrompt).
+	Name string
+	// URI is the resource URI or URI template (set only for
+	// CompletionRefTypeResource).
+	URI string
+}
+
+// CompletionResult holds argument-completion candidates returned by a backend.
+// It is the domain equivalent of the MCP CompletionResultDetails.
+type CompletionResult struct {
+	// Values are the completion candidate strings (MCP caps this at 100 items).
+	Values []string
+	// Total is the total number of options available, which may exceed len(Values).
+	Total int
+	// HasMore indicates additional options exist beyond those in Values.
+	HasMore bool
+}
+
+// MaxResourceURILength caps the length, in bytes, of a client-supplied resource
+// URI that is matched against RFC 6570 resource templates.
+//
+// Template matching is not linear: its cost is quadratic in the number of
+// separators a URI places inside a template variable, and it takes no context,
+// so a closed connection or request deadline cannot stop it. The request body
+// cap is 8MB and only CallTool is rate-limited, so without this cap a handful
+// of resources/read, resources/subscribe or completion/complete requests could
+// pin a CPU for minutes. Exact concrete-resource and template-string lookups are
+// map lookups and are not subject to the cap. 2048 bytes is the conventional
+// practical URL limit and far beyond any resource URI a backend advertises.
+const MaxResourceURILength = 2048
 
 // RoutingTable contains the mappings from capability names to backend targets.
 // This is the output of the aggregation phase and input to the router.
@@ -605,8 +785,22 @@ type RoutingTable struct {
 	// Resources maps resource URIs to their backend targets.
 	Resources map[string]*BackendTarget
 
+	// ResourceTemplates maps resource URI-template strings to their backend targets.
+	// The router consults this when an exact Resources lookup misses: it matches
+	// the requested URI against each template and routes to the first match.
+	ResourceTemplates map[string]*BackendTarget
+
 	// Prompts maps prompt names to their backend targets.
 	Prompts map[string]*BackendTarget
+
+	// WorkloadIDs holds the ID of every known workload: the core fills it with
+	// every registry backend, including unhealthy ones and ones that
+	// contributed no capabilities, and every configured member the registry
+	// holds as reserved (ReservingRegistry.Reserve). The router uses it to tell a
+	// "{workloadID}.{toolName}" step reference apart from a tool name that
+	// merely contains a dot. May be nil, in which case only the workload IDs
+	// of the targets in Tools are known.
+	WorkloadIDs map[string]struct{}
 }
 
 // ConflictResolutionStrategy defines how to handle capability name conflicts.
@@ -647,8 +841,18 @@ type BackendClient interface {
 	// CallTool invokes a tool on the backend MCP server.
 	// The meta parameter contains _meta fields from the client request that should be forwarded to the backend.
 	// Returns the complete tool result including _meta field from the backend response.
+	//
+	// paramHeaders carries the SEP-2243 Mcp-Param-* headers mirrored from the tool's
+	// x-mcp-header-designated arguments, keyed by full header name. It is supplied by
+	// the caller because deriving it needs the tool's inputSchema, which lives in the
+	// aggregated capability view rather than on BackendTarget; passing it explicitly
+	// keeps this client free of a schema cache and its staleness window. nil or empty
+	// means nothing to mirror, which is the common case. It applies only to a Modern
+	// (2026-07-28) backend hop -- SEP-2243 is part of that revision -- and is ignored
+	// for a Legacy backend.
 	CallTool(
-		ctx context.Context, target *BackendTarget, toolName string, arguments map[string]any, meta map[string]any,
+		ctx context.Context, target *BackendTarget, toolName string, arguments map[string]any,
+		meta map[string]any, paramHeaders map[string]string,
 	) (*ToolCallResult, error)
 
 	// ReadResource retrieves a resource from the backend MCP server.
@@ -659,9 +863,43 @@ type BackendClient interface {
 	// Returns the complete prompt result including _meta field.
 	GetPrompt(ctx context.Context, target *BackendTarget, name string, arguments map[string]any) (*PromptGetResult, error)
 
+	// Complete requests argument-completion candidates from the backend MCP server
+	// (the completion/complete method). ref identifies the prompt or resource being
+	// completed; argName/argValue are the argument name and its partial value;
+	// contextArgs carries previously-resolved argument values for multi-argument
+	// completion (may be nil). For a CompletionRefTypePrompt ref, the prompt name is
+	// translated to the backend's own name via target.GetBackendCapabilityName.
+	//
+	// If the backend does not advertise the completions capability, an empty (non-nil)
+	// CompletionResult is returned without error, matching the MCP spec's lenient
+	// completion semantics.
+	Complete(
+		ctx context.Context, target *BackendTarget, ref CompletionRef,
+		argName, argValue string, contextArgs map[string]string,
+	) (*CompletionResult, error)
+
 	// ListCapabilities queries a backend for its capabilities.
 	// Returns tools, resources, and prompts exposed by the backend.
 	ListCapabilities(ctx context.Context, target *BackendTarget) (*CapabilityList, error)
+}
+
+// RevisionReporter reports a backend's resolved MCP protocol revision, keyed by
+// workload ID. The second return distinguishes "known" from "not probed yet" —
+// callers must not read the Revision when it is false, since RevisionLegacy is
+// the zero value.
+//
+// Deliberately NOT part of [BackendClient]: it is a read-model for
+// status/telemetry and for deciding whether a Legacy session connect is worth
+// attempting, not a protocol operation, and every BackendClient implementation
+// (including the generated mocks) would otherwise have to satisfy it. Consumers
+// type-assert to it and degrade gracefully when the assertion fails.
+//
+// Because that assertion is the failure mode — a wrapper that forgets to forward
+// CachedRevision silently disables the behaviour with no compile error —
+// implementations should pin themselves with a compile-time assertion, e.g.
+// `var _ vmcp.RevisionReporter = (*httpBackendClient)(nil)`.
+type RevisionReporter interface {
+	CachedRevision(workloadID string) (mcp.Revision, bool)
 }
 
 // CapabilityList contains the capabilities from a backend's MCP server.
@@ -673,6 +911,9 @@ type CapabilityList struct {
 	// Resources available on this backend.
 	Resources []Resource
 
+	// ResourceTemplates available on this backend.
+	ResourceTemplates []ResourceTemplate
+
 	// Prompts available on this backend.
 	Prompts []Prompt
 
@@ -681,4 +922,10 @@ type CapabilityList struct {
 
 	// SupportsSampling indicates if the backend supports MCP sampling.
 	SupportsSampling bool
+
+	// UnavailableLists names the list methods (such as "prompts/list") whose
+	// listing failed transiently and was reported as an empty list rather than
+	// failing the backend. An empty list for a method named here means its
+	// items are unknown, not that the backend has none.
+	UnavailableLists []string
 }

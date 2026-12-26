@@ -339,15 +339,6 @@ func NewRegistryRoutes() *RegistryRoutes {
 	}
 }
 
-// NewRegistryRoutesWithProvider creates a new RegistryRoutes with a custom config provider
-// This is useful for testing
-func NewRegistryRoutesWithProvider(provider config.Provider) *RegistryRoutes {
-	return &RegistryRoutes{
-		configProvider: provider,
-		configService:  regpkg.NewConfiguratorWithProvider(provider),
-	}
-}
-
 // NewRegistryRoutesForServe creates RegistryRoutes configured for serve mode.
 // In serve mode, the registry provider uses non-interactive auth (no browser OAuth).
 func NewRegistryRoutesForServe() *RegistryRoutes {
@@ -448,12 +439,12 @@ func (rr *RegistryRoutes) listRegistries(w http.ResponseWriter, _ *http.Request)
 
 //	 addRegistry
 //
-//		@Summary		Add a registry
-//		@Description	Add a new registry
+//		@Summary		Add a registry (unavailable)
+//		@Description	This endpoint is retained for API compatibility, accepts no request body, and always returns 501 Not Implemented.
+//		@Description	Custom registries are not currently supported.
 //		@Tags			registry
-//		@Accept			json
-//		@Produce		json
-//		@Success		501		{string}	string	"Not Implemented"
+//		@Produce		plain
+//		@Failure		501	{string}	string	"Not Implemented"
 //		@Router			/api/v1beta/registry [post]
 func (*RegistryRoutes) addRegistry(w http.ResponseWriter, _ *http.Request) {
 	// Currently, only the default registry is supported

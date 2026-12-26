@@ -15,7 +15,7 @@ graph LR
         Operator[Operator Mode<br/>thv-operator]
     end
 
-    CLI --> Docker[Docker/Podman<br/>Colima<br/>Rancher Desktop<br/>OrbStack]
+    CLI --> Docker[Docker/Podman<br/>Colima/Rancher/OrbStack<br/>Apple container]
     UI --> Docker
     Operator --> K8s[Kubernetes]
 
@@ -31,7 +31,7 @@ graph LR
 | Feature | Local CLI | Local UI | Kubernetes |
 |---------|-----------|----------|------------|
 | **Binary** | `thv` | `thv` (API server) | `thv-operator` + `thv-proxyrunner` |
-| **Container Runtime** | Docker/Podman/Colima/Rancher/OrbStack | Docker/Podman/Colima/Rancher/OrbStack | Kubernetes |
+| **Container Runtime** | Docker/Podman/Colima/Rancher/OrbStack/Apple container | Docker/Podman/Colima/Rancher/OrbStack/Apple container | Kubernetes |
 | **Process Management** | Detached processes | API-managed | Operator-managed |
 | **State Storage** | Local filesystem | Local filesystem | etcd (K8s API) |
 | **Scaling** | Single machine | Single machine | Cluster-wide |
@@ -45,7 +45,7 @@ graph LR
 graph TB
     User[User] -->|CLI Commands| THV[thv binary]
     THV -->|spawn detached| Proxy[Proxy Process]
-    Proxy -->|Docker API| Runtime[Container Runtime<br/>Docker/Podman/Colima<br/>Rancher Desktop/OrbStack]
+    Proxy -->|Runtime API / CLI| Runtime[Container Runtime<br/>Docker/Podman/Colima<br/>Rancher/OrbStack/Apple container]
     Runtime -->|creates| Container[MCP Server Container]
     Proxy -->|stdin/stdout or HTTP| Container
     Client[MCP Client] -->|HTTP/SSE/Streamable| Proxy
@@ -65,7 +65,7 @@ graph TB
    - Instantiates workloads API (`pkg/workloads/manager.go`)
 
 3. **Workload Manager**:
-   - Detects available container runtime (Podman → Docker → Colima)
+   - Detects available container runtime (Docker/Podman/Colima → Apple container on macOS)
    - Creates container via Runtime API
    - Spawns detached proxy process
 
@@ -83,28 +83,64 @@ graph TB
 
 ### Container Runtime Selection
 
-**Implementation**: `pkg/container/docker/sdk/factory.go` (with per-runtime socket discovery in `pkg/container/docker/sdk/client_unix.go`)
+**Implementation**: `pkg/container/factory.go`, `pkg/container/docker/sdk/factory.go` (socket discovery in `pkg/container/docker/sdk/client_unix.go`), and `pkg/container/apple/`
 
-The CLI automatically detects container runtimes in this order:
+Set `TOOLHIVE_RUNTIME` (`docker`, `apple`, or `kubernetes`) to pin a specific runtime (both container execution and image management honor `TOOLHIVE_RUNTIME` to avoid split-brain across runtimes). Otherwise, ToolHive auto-detects registered runtimes in priority order:
 
-1. **Podman** - Checks for Podman socket at:
+1. **Docker-compatible runtimes** (`Priority: 100`) — checks sockets in this order:
+
+   - **Podman** - Checks for Podman socket at:
    - `$TOOLHIVE_PODMAN_SOCKET` (if set)
+   - `container_runtime.podman_socket` in the config file (if set)
    - `/var/run/podman/podman.sock`
    - `$XDG_RUNTIME_DIR/podman/podman.sock`
    - `~/.local/share/containers/podman/machine/podman.sock` (Podman Machine on macOS)
    - `$TMPDIR/podman/*-api.sock` (Podman Machine API on macOS)
 
-2. **Docker** (including Docker Desktop, Rancher Desktop, and OrbStack) - Checks for Docker socket at:
+   - **Docker** (including Docker Desktop, Rancher Desktop, and OrbStack) - Checks for Docker socket at:
    - `$TOOLHIVE_DOCKER_SOCKET` (if set)
+   - `container_runtime.docker_socket` in the config file (if set)
    - `/var/run/docker.sock`
    - `~/.docker/run/docker.sock` (Docker Desktop on macOS)
    - `~/.docker/desktop/docker.sock` (Docker Desktop on Linux)
    - `~/.rd/docker.sock` (Rancher Desktop on macOS)
    - `~/.orbstack/run/docker.sock` (OrbStack on macOS)
 
-3. **Colima** - Checks for Colima socket at:
-   - `$TOOLHIVE_COLIMA_SOCKET` (if set)
-   - `~/.colima/default/docker.sock`
+   - **Colima** - Checks for Colima socket at:
+     - `$TOOLHIVE_COLIMA_SOCKET` (if set)
+     - `container_runtime.colima_socket` in the config file (if set)
+     - `~/.colima/default/docker.sock`
+
+2. **Apple macOS native container** (`Priority: 150`, `darwin` builds only) — passively checks for Apple Silicon (`arm64`), `container` CLI v1.0+ in `PATH`, and a running daemon (`container system status`). Never auto-starts the daemon.
+   - Uses two-phase stdio lifecycle (`container create -i` followed by `container start -a -i`); re-attaching stdio to an already-running container is not supported.
+   - Environment variables (including resolved secrets) are passed via a `0600` temporary `--env-file` deleted immediately after container creation/start rather than `-e` CLI arguments. Values or keys containing NUL or any line separator recognized by `apple/container`'s Swift parser (`\n`, `\r`, `\v`, `\f`, U+0085, U+2028, U+2029) are rejected (unlike Docker's API), so multi-line secrets such as PEM keys should be mounted as files rather than passed as environment variables.
+   - `--isolate-network` requires macOS 26 (Tahoe) or later for custom `--internal` vmnet networks and mounts Squid/Envoy proxy configs via temporary read-only VirtioFS directories. Direct outbound internet egress, the `default` vmnet gateway, and host loopback (`127.0.0.1`) listeners are unreachable from the isolated container, and Squid/Envoy block proxied traffic to all discovered vmnet gateway IPs and the host's own LAN/VPN interface addresses unless `--allow-docker-gateway` is set. Because `apple/container`'s `--internal` network uses macOS `vmnet` `hostOnly` mode, host services listening on any non-loopback address (wildcard `0.0.0.0` / `::`, a LAN IP or a VPN interface address) remain directly reachable from the container without going through the proxy; keep local host services bound to `127.0.0.1`.
+   - `--network host` (because Apple containers run inside isolated Linux VMs) and `--privileged` are rejected.
+   - Bind-mounting a host file alongside its immediate parent host directory (for example, `proj:/app` and `proj/config.json:/etc/cfg.json`) is rejected because `apple/container` drops or empties the parent directory mount; mount the directory alone or place the file outside that directory.
+   - If published HTTP ports (`container run -p` or HTTP/SSE MCP workloads) fail to connect while the container itself is running, check macOS **System Settings → Privacy & Security → Local Network** for your terminal / `container` helper (macOS Local Network denials can surface as `No route to host` / errno 65 in Apple's port forwarder).
+   - Workload names are limited to 63 characters, apple/container's container ID limit. Proxy sidecar and internal network names derived from longer workload names are truncated with a short hash suffix.
+   - ToolHive verifies ownership before reusing, stopping, replacing, deleting, or rolling back containers and networks: primary workloads require `toolhive=true` (matching regular vs. auxiliary role on replacement), proxy sidecars require `toolhive-auxiliary-workload=true` plus matching `toolhive-owner` and `toolhive-proxy-role` labels, internal networks require matching ToolHive ownership labels and `hostOnly` mode, and deploy rollbacks additionally match the per-deployment `toolhive-deploy-id` label. Orphan cleanup runs through the optional `runtime.OrphanCleaner` interface (touching only verified sidecars and networks), and workloads persist their owning `container_runtime` so runtime auto-detection changes do not mark workloads unhealthy or remove state under the wrong runtime.
+   - Live hardware integration tests are gated behind the `apple_container_integration` build tag (not executed on Linux CI) and run on Apple Silicon Macs with `container system start` via `task test-integration-apple-container` (macOS 26+ required for network-isolation specs).
+
+An environment variable or config file entry is an explicit override: when
+set, it is the only candidate for its runtime and auto-detection is skipped. A
+`TOOLHIVE_*_SOCKET` variable takes precedence over the config file. A config
+file entry only applies to its own runtime, so a stale `podman_socket` rules
+out Podman but does not stop Docker or Colima from being detected.
+
+The config file entries persist the overrides in
+`$XDG_CONFIG_HOME/toolhive/config.yaml`, which helps when the CLI and the
+desktop UI are launched with different environments:
+
+```yaml
+container_runtime:
+  docker_socket: /run/user/1000/docker.sock
+  podman_socket: /run/user/1000/podman/podman.sock
+  colima_socket: /home/user/.colima/custom/docker.sock
+```
+
+On Windows, `docker_socket` and `podman_socket` take named pipe paths (for
+example `\\.\pipe\docker_engine`) and `colima_socket` is ignored.
 
 ### Detached Process Model
 
@@ -153,7 +189,7 @@ graph TB
     User[User] -->|Web Browser| Studio[ToolHive Studio<br/>Web UI]
     Studio -->|REST API| APIServer[thv serve<br/>API Server]
     APIServer -->|Internal| Workloads[Workloads Manager]
-    Workloads -->|Runtime API| Runtime[Container Runtime<br/>Docker/Podman/Rancher]
+    Workloads -->|Runtime API| Runtime[Container Runtime<br/>Docker/Podman/Rancher/Apple]
     Runtime -->|creates| Container[MCP Server Container]
     Container -->|managed by| Proxy[Proxy Process]
     Client[MCP Client] -->|HTTP| Proxy
@@ -168,8 +204,9 @@ graph TB
 
 1. **User starts UI**: ToolHive Studio application launches
 
-2. **Studio spawns API server**: `thv serve`
-   - Starts HTTP API server on configurable port (default: 8080)
+2. **Studio spawns API server**: `thv serve --openapi --socket=<path>`
+   - Binds a UNIX socket (a named pipe on Windows), not a TCP port, so the API
+     is reachable only by local processes — no web page can reach it
    - Exposes RESTful endpoints for workload management
 
 3. **API Server (`pkg/api/server.go`)**:
@@ -200,6 +237,63 @@ Full API documentation available at:
 - `/api/v1beta/registry` - Registry browsing
 - `/api/v1beta/clients` - Client configuration
 - `/api/v1beta/groups` - Group management
+
+### Browser protections on a TCP listener
+
+When `thv serve` listens on TCP (`--host`/`--port`) instead of a UNIX socket, a
+web page in the user's browser can reach it. Before authentication and before
+any handler, the API server (`pkg/api/server.go`, `pkg/api/host_guard.go`)
+rejects with HTTP 403:
+
+- **A Host header the server is not served as** (DNS-rebinding protection). A
+  page on `attacker.example` that rebinds its name to the API's address is
+  same-origin with the API, so its GETs carry no Origin header, but its Host
+  header is still `attacker.example`. Accepted host names are `localhost`, any
+  loopback IP literal (`127.0.0.0/8` or `::1`, not the IPv4-mapped form
+  `::ffff:127.0.0.1`), the `--host` value, and the host of each
+  `--allowed-origins` entry, compared case-insensitively with the port and one
+  trailing dot ignored; IP literals are compared in canonical form. A request
+  with no Host header at all (an HTTP/1.0 health check) passes, since browsers
+  always send one. A client that reaches the API through another DNS name or a
+  non-loopback IP address (a compose or Kubernetes service name or a LAN
+  address with `--host 0.0.0.0`, or `host.docker.internal` from a container on
+  Docker Desktop) is rejected with a WARN log; if the API is really served
+  under that name or address, bind to it with `--host <address>` or add it
+  with `--allowed-origins=http://<name-or-address>:<port>`. On a
+  `--host 0.0.0.0` (or `::`) bind, only the configured unspecified address is
+  admitted, so `Host: [::]:PORT` is rejected on a `0.0.0.0` bind and
+  `Host: 0.0.0.0:PORT` on a `::` bind.
+
+  The check also covers `/health`. A health checker that sends the target's IP
+  address as Host gets 403 when that address is not loopback, not the `--host`
+  value and not listed: a Kubernetes `httpGet` probe sends the pod IP, cloud
+  load-balancer target checks and Docker peers send the container or instance
+  IP. Since these addresses change, send a fixed Host instead: set the probe's
+  `httpHeaders` to `Host: localhost`, use a `tcpSocket` probe, or use an
+  HTTP/1.0 check that sends no Host.
+- **An Origin header not on the allowlist.** A loopback bind derives
+  `http://localhost:PORT`, `http://127.0.0.1:PORT` and `http://[::1]:PORT`.
+  `--allowed-origins` (repeatable) replaces that list, so on a loopback bind
+  re-add `http://localhost:PORT` if you still use `/api/doc`. Each entry must
+  be `scheme://host[:port]` (http or https, no path, userinfo, `null` or `*`);
+  `thv serve` refuses to start otherwise. A non-loopback bind
+  without `--allowed-origins` rejects every request that carries an Origin,
+  and logs a WARN at startup. So does `--port 0`, whose port is unknown when the
+  allowlist is built: the `/api/doc` page then loads, but its requests that
+  carry an Origin (POST, PUT, DELETE) are rejected.
+- **A request without an Origin header whose `Sec-Fetch-Site` is `cross-site`
+  or `same-site`**: a cross-site `<img>`, `<script>` or no-cors `fetch`.
+  Browsers send `Sec-Fetch-Site` to loopback and HTTPS origins only, so on a
+  plain-HTTP non-loopback bind this check does not fire; protect such a bind
+  with authentication (`--oidc-*`).
+
+Non-browser clients (curl, SDKs, scripts) send neither Origin nor
+`Sec-Fetch-Site`, so only the Host check applies to them: they are unaffected
+when they reach the API as `localhost` or a loopback IP address, but one that
+uses another DNS name or a non-loopback IP address gets 403 until that name or
+address is the `--host` value or is added with `--allowed-origins`.
+The same Origin and `Sec-Fetch-Site` rules guard the `thv llm` localhost proxy,
+which admits no browser Origin at all.
 
 ### Observability: OTEL Distributed Tracing and Sentry Error Reporting
 
@@ -429,6 +523,12 @@ classDiagram
         ...
     }
 
+    class AppleRuntime {
+        +DeployWorkload()
+        +StopWorkload()
+        ...
+    }
+
     class KubernetesRuntime {
         +DeployWorkload()
         +StopWorkload()
@@ -436,11 +536,13 @@ classDiagram
     }
 
     Runtime <|-- DockerRuntime
+    Runtime <|-- AppleRuntime
     Runtime <|-- KubernetesRuntime
 ```
 
 **Implementation files:**
 - Docker: `pkg/container/docker/` (implementation details in Docker engine integration)
+- Apple container: `pkg/container/apple/` (wraps `apple/container` 1.0+ CLI on macOS Apple Silicon)
 - Kubernetes: Operator uses Kubernetes API directly, not the Runtime interface
 
 ### RunConfig Portability

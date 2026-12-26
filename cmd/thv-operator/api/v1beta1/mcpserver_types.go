@@ -8,6 +8,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	ratelimittypes "github.com/stacklok/toolhive/pkg/ratelimit/types"
 )
 
@@ -127,6 +128,11 @@ const (
 	// which is not supported for MCPServer (use VirtualMCPServer for multi-upstream).
 	ConditionReasonExternalAuthConfigMultiUpstream = "MultiUpstreamNotSupported"
 
+	// ConditionReasonExternalAuthConfigValid indicates the referenced
+	// MCPExternalAuthConfig passed every check the MCPServer controller applies
+	// to it. Mirrors ConditionReasonMCPRemoteProxyExternalAuthConfigValid.
+	ConditionReasonExternalAuthConfigValid = "ExternalAuthConfigValid"
+
 	// ConditionReasonWebhookConfigInvalid indicates the referenced webhook config is invalid or missing
 	ConditionReasonWebhookConfigInvalid = "WebhookConfigInvalid"
 
@@ -156,6 +162,9 @@ const (
 
 	// ConditionReasonAuthServerRefInvalidType indicates the referenced config is not an embeddedAuthServer
 	ConditionReasonAuthServerRefInvalidType = "AuthServerRefInvalidType"
+
+	// ConditionReasonAuthServerRefInvalidConfig indicates the referenced embedded auth server configuration is invalid.
+	ConditionReasonAuthServerRefInvalidConfig = "AuthServerRefInvalidConfig"
 
 	// ConditionReasonAuthServerRefMultiUpstream indicates multi-upstream is not supported
 	ConditionReasonAuthServerRefMultiUpstream = "MultiUpstreamNotSupported"
@@ -221,6 +230,7 @@ const SessionStorageProviderRedis = "redis"
 // +kubebuilder:validation:XValidation:rule="!has(self.rateLimiting) || (has(self.sessionStorage) && self.sessionStorage.provider == 'redis')",message="rateLimiting requires sessionStorage with provider 'redis'"
 // +kubebuilder:validation:XValidation:rule="!(has(self.rateLimiting) && has(self.rateLimiting.perUser)) || has(self.oidcConfigRef) || has(self.externalAuthConfigRef)",message="rateLimiting.perUser requires authentication (oidcConfigRef or externalAuthConfigRef)"
 // +kubebuilder:validation:XValidation:rule="!has(self.rateLimiting) || !has(self.rateLimiting.tools) || self.rateLimiting.tools.all(t, !has(t.perUser)) || has(self.oidcConfigRef) || has(self.externalAuthConfigRef)",message="per-tool perUser rate limiting requires authentication (oidcConfigRef or externalAuthConfigRef)"
+// +kubebuilder:validation:XValidation:rule="!has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader) || size(self.oidcConfigRef.tokenHeader) == 0",message="oidcConfigRef.tokenHeader is only supported on VirtualMCPServer"
 //
 //nolint:lll // CEL validation rules exceed line length limit
 type MCPServerSpec struct {
@@ -271,13 +281,17 @@ type MCPServerSpec struct {
 	// +optional
 	Volumes []Volume `json:"volumes,omitempty"`
 
-	// Resources defines the resource requirements for the MCP server container
+	// Resources defines the resource requirements for the proxy runner
+	// ("toolhive") container in the proxy Deployment. It does not apply to the
+	// MCP server container. To set resources on the MCP server container, set
+	// them on the "mcp" container in podTemplateSpec.
 	// +optional
 	Resources ResourceRequirements `json:"resources,omitempty"`
 
 	// Secrets are references to secrets to mount in the MCP server container
 	// +listType=map
 	// +listMapKey=name
+	// +listMapKey=key
 	// +optional
 	Secrets []SecretRef `json:"secrets,omitempty"`
 
@@ -286,7 +300,8 @@ type MCPServerSpec struct {
 	// +optional
 	ServiceAccount *string `json:"serviceAccount,omitempty"`
 
-	// PermissionProfile defines the permission profile to use
+	// PermissionProfile is deprecated and retained for API compatibility. It is
+	// not supported by the Kubernetes operator and has no effect.
 	// +optional
 	PermissionProfile *PermissionProfileRef `json:"permissionProfile,omitempty"`
 
@@ -337,7 +352,21 @@ type MCPServerSpec struct {
 	// +optional
 	ToolConfigRef *ToolConfigRef `json:"toolConfigRef,omitempty"`
 
-	// ExternalAuthConfigRef references a MCPExternalAuthConfig resource for external authentication.
+	// Instructions sets the instructions clients receive in the result of a successful
+	// initialize or server/discover request: the proxy combines it with the
+	// instructions the MCP server returns, as mode says. Clients commonly add server
+	// instructions to the model's context, so this adds policy or usage guidance
+	// without changing the server.
+	// +optional
+	Instructions *instructions.Config `json:"instructions,omitempty"`
+
+	// ExternalAuthConfigRef references an MCPExternalAuthConfig resource for external authentication.
+	// Supported types are tokenExchange, unauthenticated, embeddedAuthServer, and
+	// obo. For new embedded authorization
+	// server configurations, prefer AuthServerRef. headerInjection, upstreamInject,
+	// and xaa are accepted but not applied by the MCPServer: they take effect when
+	// a VirtualMCPServer discovers this server as a backend. Other types are
+	// reported in status.conditions with Reason: UnsupportedAuthType.
 	// The referenced MCPExternalAuthConfig must exist in the same namespace as this MCPServer.
 	// +optional
 	ExternalAuthConfigRef *ExternalAuthConfigRef `json:"externalAuthConfigRef,omitempty"`
@@ -372,6 +401,12 @@ type MCPServerSpec struct {
 	// +optional
 	EndpointPrefix string `json:"endpointPrefix,omitempty"`
 
+	// MaxRequestBodySize is the maximum inbound MCP proxy request body size in bytes.
+	// Zero uses the default limit of 8 MiB.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxRequestBodySize int64 `json:"maxRequestBodySize,omitempty"`
+
 	// GroupRef references the MCPGroup this server belongs to.
 	// The referenced MCPGroup must be in the same namespace.
 	// +optional
@@ -391,6 +426,7 @@ type MCPServerSpec struct {
 	// When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
 	// management to an HPA or other external controller.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
 
@@ -400,6 +436,7 @@ type MCPServerSpec struct {
 	// When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
 	// management to an HPA or other external controller.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	BackendReplicas *int32 `json:"backendReplicas,omitempty"`
 
@@ -412,6 +449,15 @@ type MCPServerSpec struct {
 	// Requires Redis session storage to be configured for distributed rate limiting.
 	// +optional
 	RateLimiting *ratelimittypes.RateLimitConfig `json:"rateLimiting,omitempty"`
+
+	// ProxyReadTimeout bounds how long the proxy spends reading a full request
+	// (headers + body), mitigating slow-upload connection exhaustion. Applies to
+	// all transports. Defaults to 30s if not specified. Example: "1m".
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="proxyReadTimeout must be non-negative"
+	// +optional
+	ProxyReadTimeout *metav1.Duration `json:"proxyReadTimeout,omitempty"`
 }
 
 // ResourceOverrides defines overrides for annotations and labels on created resources
@@ -426,6 +472,8 @@ type ResourceOverrides struct {
 }
 
 // ProxyDeploymentOverrides defines overrides specific to the proxy deployment
+//
+//nolint:lll // CEL validation rules exceed line length limit
 type ProxyDeploymentOverrides struct {
 	// ResourceMetadataOverrides is embedded to inherit annotations and labels fields
 	ResourceMetadataOverrides `json:",inline"` // nolint:revive
@@ -445,6 +493,33 @@ type ProxyDeploymentOverrides struct {
 	// +listType=atomic
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+
+	// NodeSelector constrains the proxy pod to nodes with matching labels.
+	// Mirrors the scheduling control podTemplateSpec gives the MCP server pod, so
+	// the proxy can be steered onto the same nodes (e.g. a pre-warmed pool).
+	// On MCPRemoteProxy, spec.podTemplateSpec also reaches the proxy pod: the two
+	// maps are merged, and podTemplateSpec wins on keys set in both.
+	// +optional
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+
+	// Tolerations allow the proxy pod to schedule onto tainted nodes, such as a
+	// dedicated pre-warmed pool.
+	// On MCPRemoteProxy, spec.podTemplateSpec also reaches the proxy pod, and this
+	// list is atomic: a podTemplateSpec that sets tolerations replaces this field
+	// rather than adding to it.
+	// +listType=atomic
+	// +optional
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+
+	// Affinity sets node/pod affinity and anti-affinity for the proxy pod.
+	// On MCPRemoteProxy, spec.podTemplateSpec also reaches the proxy pod: the two
+	// are merged per sub-field, and podTemplateSpec wins on sub-fields set in both.
+	// The schema does not enforce int32 on the embedded weights, so these rules do.
+	// +kubebuilder:validation:XValidation:rule="!has(self.nodeAffinity) || !has(self.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution) || self.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t, t.weight >= -2147483648 && t.weight <= 2147483647)",message="nodeAffinity preferred term weights must fit in int32"
+	// +kubebuilder:validation:XValidation:rule="!has(self.podAffinity) || !has(self.podAffinity.preferredDuringSchedulingIgnoredDuringExecution) || self.podAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t, t.weight >= -2147483648 && t.weight <= 2147483647)",message="podAffinity preferred term weights must fit in int32"
+	// +kubebuilder:validation:XValidation:rule="!has(self.podAntiAffinity) || !has(self.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution) || self.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t, t.weight >= -2147483648 && t.weight <= 2147483647)",message="podAntiAffinity preferred term weights must fit in int32"
+	// +optional
+	Affinity *corev1.Affinity `json:"affinity,omitempty"`
 }
 
 // ResourceMetadataOverrides defines metadata overrides for a resource
@@ -536,6 +611,11 @@ type SecretRef struct {
 // into the vMCP ConfigMap so the vMCP process receives connection parameters at startup.
 //
 // +kubebuilder:validation:XValidation:rule="self.provider == 'redis' ? has(self.address) : true",message="address is required"
+// +kubebuilder:validation:XValidation:rule="!has(self.tls) || self.provider == 'redis'",message="tls is only supported when provider is redis"
+// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.tls.caCertSecretRef) || !has(self.tls.insecureSkipVerify) || !self.tls.insecureSkipVerify",message="tls.insecureSkipVerify disables certificate verification, so tls.caCertSecretRef would be ignored; set only one"
+// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.tls.caCertSecretRef) || (size(self.tls.caCertSecretRef.name) > 0 && size(self.tls.caCertSecretRef.key) > 0)",message="tls.caCertSecretRef requires a non-empty name and key"
+//
+//nolint:lll // CEL validation rules exceed line length limit
 type SessionStorageConfig struct {
 	// Provider is the session storage backend type
 	// +kubebuilder:validation:Enum=memory;redis
@@ -550,16 +630,40 @@ type SessionStorageConfig struct {
 	// DB is the Redis database number
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:default=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	DB int32 `json:"db,omitempty"`
 
-	// KeyPrefix is an optional prefix for all Redis keys used by ToolHive
+	// KeyPrefix is an optional prefix for all Redis keys used by ToolHive.
+	//
+	// The operator appends a per-resource segment "{<kind>:<namespace>:<name>}:"
+	// to this prefix (default "thv:proxy:session:" for MCPServer and
+	// MCPRemoteProxy, "thv:vmcp:session:" for VirtualMCPServer), so replicas of
+	// one resource share sessions while resources that exist at the same time
+	// never read each other's. A prefix set here gets the segment too, so
+	// upgrading from a version without it changes every session key once:
+	// existing sessions are reset, including while the Deployment rolls. The
+	// prefix must not contain '{' or '}', because the segment is the Redis
+	// Cluster hash tag. The segment does not include the resource UID: a
+	// resource deleted and recreated under the same kind, namespace and name
+	// reaches the old sessions still inside their TTL. Clusters that share one
+	// Redis server must each use their own prefix or database.
 	// +optional
 	KeyPrefix string `json:"keyPrefix,omitempty"`
 
 	// PasswordRef is a reference to a Secret key containing the Redis password
 	// +optional
 	PasswordRef *SecretKeyRef `json:"passwordRef,omitempty"`
+
+	// TLS enables TLS for the Redis session storage connection and, when rate
+	// limiting is configured, for the rate-limit connection to the same Redis.
+	// When omitted, the connections are plaintext and the Redis password and
+	// session data cross the network unencrypted. An empty object enables TLS
+	// with server certificate verification against the system root CAs; set
+	// caCertSecretRef for a private CA. A failed handshake never falls back to
+	// plaintext. Only used when provider is redis.
+	// +optional
+	TLS *RedisTLSConfig `json:"tls,omitempty"`
 }
 
 // RateLimitConfig defines rate limiting configuration for an MCP server.
@@ -577,10 +681,12 @@ type ToolRateLimitConfig = ratelimittypes.ToolRateLimitConfig
 
 // Permission profile types
 const (
-	// PermissionProfileTypeBuiltin is the type for built-in permission profiles
+	// PermissionProfileTypeBuiltin is the deprecated type for built-in permission
+	// profiles. Permission profiles are not supported for MCPServer workloads.
 	PermissionProfileTypeBuiltin = "builtin"
 
-	// PermissionProfileTypeConfigMap is the type for permission profiles stored in ConfigMaps
+	// PermissionProfileTypeConfigMap is the deprecated type for permission profiles
+	// stored in ConfigMaps. Permission profiles are not supported for MCPServer workloads.
 	PermissionProfileTypeConfigMap = "configmap"
 )
 
@@ -593,7 +699,8 @@ const (
 	AuthzConfigTypeInline = "inline"
 )
 
-// PermissionProfileRef defines a reference to a permission profile
+// PermissionProfileRef defines a deprecated reference to a permission profile.
+// Permission profiles are not supported for MCPServer workloads.
 type PermissionProfileRef struct {
 	// Type is the type of permission profile reference
 	// +kubebuilder:validation:Enum=builtin;configmap
@@ -612,7 +719,8 @@ type PermissionProfileRef struct {
 	Key string `json:"key,omitempty"`
 }
 
-// PermissionProfileSpec defines the permissions for an MCP server
+// PermissionProfileSpec defines deprecated permissions for an MCP server.
+// Permission profiles are not supported for MCPServer workloads.
 // +gendoc
 type PermissionProfileSpec struct {
 	// Read is a list of paths that the MCP server can read from
@@ -630,7 +738,8 @@ type PermissionProfileSpec struct {
 	Network *NetworkPermissions `json:"network,omitempty"`
 }
 
-// NetworkPermissions defines the network permissions for an MCP server
+// NetworkPermissions defines deprecated network permissions for an MCP server.
+// Permission profiles are not supported for MCPServer workloads.
 type NetworkPermissions struct {
 	// Mode specifies the network mode for the container (e.g., "host", "bridge", "none")
 	// When empty, the default container runtime network mode is used
@@ -661,9 +770,14 @@ type OutboundNetworkPermissions struct {
 }
 
 // CABundleSource defines a source for CA certificate bundles.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.configMapRef) && size(self.configMapRef.name) > 0",message="configMapRef.name is required and must be non-empty"
+//
+//nolint:lll // CEL validation rule exceeds line length limit
 type CABundleSource struct {
 	// ConfigMapRef references a ConfigMap containing the CA certificate bundle.
-	// If Key is not specified, it defaults to "ca.crt".
+	// The ConfigMap key is required by the API. If omitted in a stored object, it
+	// defaults to "ca.crt" for backwards compatibility.
 	// +optional
 	ConfigMapRef *corev1.ConfigMapKeySelector `json:"configMapRef,omitempty"`
 }
@@ -720,6 +834,23 @@ type AuthzConfigRef struct {
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[A-Za-z_][A-Za-z0-9_]*$`
 	GroupEntityType string `json:"groupEntityType,omitempty"`
+
+	// MultiValuedClaims lists JWT claim names (bare, e.g. "scp" or "scope")
+	// whose value is exposed to Cedar in two normalized forms: "claim_<name>"
+	// as a space-delimited string and "claimset_<name>" as a Cedar Set of the
+	// claim's elements. Only list claims whose elements never contain spaces,
+	// such as OAuth scopes; do not list group or role claims, because a string
+	// value is split on spaces ("Domain Admins" becomes "Domain" and "Admins").
+	// When Type is "configMap", a multi_valued_claims entry
+	// in the referenced ConfigMap is overridden by this field if both are set.
+	// The override applies only when this list is non-empty: leaving it unset
+	// or setting it to an empty list keeps the ConfigMap-supplied list, so it
+	// cannot be used to clear multi_valued_claims from the ConfigMap.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
+	MultiValuedClaims []string `json:"multiValuedClaims,omitempty"`
 }
 
 // DeprecatedInlinePrimaryUpstreamProvider returns the legacy inline
@@ -748,7 +879,8 @@ type ConfigMapAuthzRef struct {
 }
 
 // ExternalAuthConfigRef defines a reference to a MCPExternalAuthConfig resource.
-// The referenced MCPExternalAuthConfig must be in the same namespace as the MCPServer.
+// The referenced MCPExternalAuthConfig must be in the same namespace as the
+// resource containing the reference.
 type ExternalAuthConfigRef struct {
 	// Name is the name of the MCPExternalAuthConfig resource
 	// +kubebuilder:validation:Required
@@ -858,6 +990,21 @@ type PrometheusConfig struct {
 	// +kubebuilder:default=false
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
+
+	// MetricsOnTransportPort controls whether /metrics is ALSO served on the main
+	// transport port, in addition to the dedicated diagnostics port. It exists to
+	// give deployments a migration window: while true, an existing scrape
+	// configuration aimed at the transport port keeps working, so a scraper can be
+	// moved to the diagnostics port and verified before the old location goes away.
+	//
+	// Leave unset to follow the current default, which is true during the migration
+	// window and becomes false when it closes. Setting it explicitly opts out of
+	// that change: an explicit value is honoured before and after the cutover.
+	//
+	// See https://github.com/stacklok/toolhive/issues/6384 for the removal timeline.
+	//
+	// +optional
+	MetricsOnTransportPort *bool `json:"metricsOnTransportPort,omitempty"`
 }
 
 // OpenTelemetryTracingConfig defines OpenTelemetry tracing configuration
@@ -872,6 +1019,15 @@ type OpenTelemetryTracingConfig struct {
 	// +kubebuilder:validation:Pattern=`^(0(\.\d+)?|1(\.0+)?)$`
 	// +optional
 	SamplingRate string `json:"samplingRate,omitempty"`
+
+	// SampleUnsampledParents controls how a request is sampled when its incoming
+	// trace context marks its parent as not sampled. When false, such a request
+	// follows its parent and records no span at any SamplingRate. When true, it
+	// is sampled at SamplingRate, like a request without trace context. A parent
+	// marked as sampled is followed either way.
+	// +kubebuilder:default=false
+	// +optional
+	SampleUnsampledParents bool `json:"sampleUnsampledParents,omitempty"`
 }
 
 // OpenTelemetryMetricsConfig defines OpenTelemetry metrics configuration
@@ -936,6 +1092,8 @@ type MCPServerStatus struct {
 	Message string `json:"message,omitempty"`
 
 	// ReadyReplicas is the number of ready proxy replicas
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
 }
@@ -965,7 +1123,7 @@ const (
 //+kubebuilder:storageversion
 //+kubebuilder:subresource:status
 //+kubebuilder:metadata:labels=toolhive.stacklok.dev/auto-migrate-storage-version=true
-//+kubebuilder:resource:shortName=mcpserver;mcpservers,categories=toolhive
+//+kubebuilder:resource:categories=toolhive
 //+kubebuilder:printcolumn:name="Status",type="string",JSONPath=".status.phase"
 //+kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
 //+kubebuilder:printcolumn:name="Replicas",type="integer",JSONPath=".status.readyReplicas"

@@ -20,6 +20,10 @@ const (
 // MiddlewareParams represents the parameters for authentication middleware
 type MiddlewareParams struct {
 	OIDCConfig *TokenValidatorConfig `json:"oidc_config,omitempty"`
+	// EmbeddedAuthServerIssuer binds session-less-grant provenance to the local
+	// embedded authorization server. It is derived from runner configuration,
+	// not supplied by an incoming token.
+	EmbeddedAuthServerIssuer string `json:"embedded_auth_server_issuer,omitempty"`
 }
 
 // Middleware wraps authentication middleware functionality
@@ -51,6 +55,11 @@ func CreateMiddleware(config *types.MiddlewareConfig, runner types.MiddlewareRun
 	if err := json.Unmarshal(config.Parameters, &params); err != nil {
 		return fmt.Errorf("failed to unmarshal auth middleware parameters: %w", err)
 	}
+	// Only vMCP wires a proxy token header; the token exchange and AWS STS
+	// middlewares used here still read Authorization.
+	if params.OIDCConfig != nil && !IsAuthorizationHeader(params.OIDCConfig.TokenHeader) {
+		return fmt.Errorf("oidc tokenHeader %q is only supported by vMCP", params.OIDCConfig.TokenHeader)
+	}
 
 	var opts []TokenValidatorOption
 	if reader := runner.GetUpstreamTokenReader(); reader != nil {
@@ -58,6 +67,9 @@ func CreateMiddleware(config *types.MiddlewareConfig, runner types.MiddlewareRun
 	}
 	if provider := runner.GetKeyProvider(); provider != nil {
 		opts = append(opts, WithKeyProvider(provider))
+	}
+	if params.EmbeddedAuthServerIssuer != "" {
+		opts = append(opts, WithEmbeddedAuthServerIssuer(params.EmbeddedAuthServerIssuer))
 	}
 
 	middleware, authInfoHandler, err := GetAuthenticationMiddleware(context.Background(), params.OIDCConfig, opts...)

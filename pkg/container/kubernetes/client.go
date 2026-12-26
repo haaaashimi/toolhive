@@ -8,19 +8,21 @@ package kubernetes
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/cenkalti/backoff/v5"
+	"github.com/cenkalti/backoff/v7"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	apimwatch "k8s.io/apimachinery/pkg/watch"
@@ -50,6 +52,17 @@ const (
 	defaultNamespace = "default"
 	// serviceFieldManager is the field manager name for server-side apply operations
 	serviceFieldManager = "toolhive-container-manager"
+	// WorkloadFieldManager is the server-side apply field manager the proxy runner
+	// uses for the workload StatefulSet and its Services. The operator creates
+	// those objects under the same manager, so the runner's first apply replaces
+	// the operator's initial fields instead of sharing them.
+	WorkloadFieldManager = serviceFieldManager
+
+	// KubectlRestartedAtAnnotation is the pod-template annotation written by
+	// `kubectl rollout restart`. Server-side apply must re-assert it or the
+	// operator/runner clobber the bounce (#6344). Exported so operator
+	// controllers share the same key.
+	KubectlRestartedAtAnnotation = "kubectl.kubernetes.io/restartedAt"
 
 	// RunConfigMCPServerGenerationAnnotation carries the MCPServer .metadata.generation that
 	// produced the RunConfig applied to this StatefulSet. Used as a monotonic version stamp
@@ -110,6 +123,8 @@ type Client struct {
 	namespaceFunc func() string
 	// exitFunc is used for testing to override os.Exit behavior
 	exitFunc func(code int)
+	// newAttachExecutor is used for testing to override the SPDY executor used by AttachToWorkload
+	newAttachExecutor func(config *rest.Config, method string, u *url.URL) (remotecommand.Executor, error)
 }
 
 // NewClient creates a new container client
@@ -134,19 +149,19 @@ func NewClientWithConfig(clientset kubernetes.Interface, config *rest.Config) *C
 	}
 }
 
-// NewClientWithConfigAndPlatformDetector creates a new container client with a provided config and platform detector
-// This is primarily used for testing with fake clients and mock platform detectors
-func NewClientWithConfigAndPlatformDetector(
-	clientset kubernetes.Interface,
-	config *rest.Config,
-	platformDetector PlatformDetector,
-) *Client {
-	return &Client{
-		runtimeType:      runtime.TypeKubernetes,
-		client:           clientset,
-		config:           config,
-		platformDetector: platformDetector,
+// attachPodName picks the pod to attach to from the workload's pods: the
+// StatefulSet's first pod, <workloadName>-0, when it is in the list, otherwise
+// the first pod listed. The proxy-runner Role grants pods/attach on
+// <workloadName>-0 only, and with more than one replica the list order is not
+// guaranteed to put that pod first.
+func attachPodName(pods []corev1.Pod, workloadName string) string {
+	first := workloadName + "-0"
+	for i := range pods {
+		if pods[i].Name == first {
+			return first
+		}
 	}
+	return pods[0].Name
 }
 
 // AttachToWorkload implements runtime.Runtime.
@@ -181,8 +196,7 @@ func (c *Client) AttachToWorkload(ctx context.Context, workloadName string) (io.
 		return nil, nil, fmt.Errorf("%w: no pods found for workload %s", runtime.ErrWorkloadNotFound, workloadName)
 	}
 
-	// Use the first pod found
-	podName := pods.Items[0].Name
+	podName := attachPodName(pods.Items, workloadName)
 
 	attachOpts := &corev1.PodAttachOptions{
 		Container: mcpContainerName,
@@ -228,7 +242,11 @@ func (c *Client) AttachToWorkload(ctx context.Context, workloadName string) (io.
 			// This is critical because the SPDY connection state becomes corrupted
 			// after certain failures (e.g., EOF from idle timeout), and reusing
 			// a stale executor prevents recovery.
-			exec, execErr := remotecommand.NewSPDYExecutor(c.config, "POST", attachURL)
+			newExecutor := c.newAttachExecutor
+			if newExecutor == nil {
+				newExecutor = remotecommand.NewSPDYExecutor
+			}
+			exec, execErr := newExecutor(c.config, "POST", attachURL)
 			if execErr != nil {
 				return nil, fmt.Errorf("failed to create SPDY executor: %w", execErr)
 			}
@@ -236,7 +254,12 @@ func (c *Client) AttachToWorkload(ctx context.Context, workloadName string) (io.
 			return nil, exec.StreamWithContext(ctx, remotecommand.StreamOptions{
 				Stdin:  stdinReader,
 				Stdout: stdoutWriter,
-				Stderr: stdoutWriter,
+				// stderr is the MCP server's log stream, not part of the protocol.
+				// Everything written to stdoutWriter is parsed as JSON-RPC from the
+				// server, so merging stderr into it would let logged client input
+				// be forwarded as server messages. It remains available through the
+				// pod's logs, and the Docker runtime discards it the same way.
+				Stderr: io.Discard,
 				Tty:    false,
 			})
 		},
@@ -247,7 +270,8 @@ func (c *Client) AttachToWorkload(ctx context.Context, workloadName string) (io.
 			}),
 		)
 		if err != nil {
-			if statusErr, ok := err.(*errors.StatusError); ok {
+			var statusErr *apierrors.StatusError
+			if errors.As(err, &statusErr) {
 				slog.Error("kubernetes API error",
 					"status", statusErr.ErrStatus.Status,
 					"message", statusErr.ErrStatus.Message,
@@ -370,33 +394,26 @@ func (c *Client) DeployWorkload(ctx context.Context,
 
 	envVarList := buildSortedEnvVarList(envVars)
 
-	// Create a pod template spec
-	podTemplateSpec := ensureObjectMetaApplyConfigurationExists(corev1apply.PodTemplateSpec())
-
-	// Apply the patch if provided
-	if options != nil && options.K8sPodTemplatePatch != "" {
-		var err error
-		podTemplateSpec, err = applyPodTemplatePatch(podTemplateSpec, options.K8sPodTemplatePatch)
-		if err != nil {
-			return 0, fmt.Errorf("failed to apply pod template patch: %w", err)
-		}
-	}
-
-	// Ensure the pod template has required configuration (labels, etc.)
-	// Get a config to talk to the apiserver
-	cfg := c.config
-
 	// Detect platform type
 	platformDetector := c.platformDetector
 	if platformDetector == nil {
 		platformDetector = NewDefaultPlatformDetector()
 	}
-	platform, err := platformDetector.DetectPlatform(cfg)
+	platform, err := platformDetector.DetectPlatform(c.config)
 	if err != nil {
 		return 0, fmt.Errorf("can't determine api server type: %w", err)
 	}
 
-	podTemplateSpec = ensurePodTemplateConfig(podTemplateSpec, containerLabels, platform)
+	// Create the pod template from the patch, if provided, and ensure it has
+	// the required configuration (labels, security context, etc.)
+	var podTemplatePatch string
+	if options != nil {
+		podTemplatePatch = options.K8sPodTemplatePatch
+	}
+	podTemplateSpec, err := newPodTemplate(podTemplatePatch, containerLabels, platform)
+	if err != nil {
+		return 0, err
+	}
 
 	// Configure the MCP container
 	err = configureMCPContainer(
@@ -414,11 +431,11 @@ func (c *Client) DeployWorkload(ctx context.Context,
 	}
 
 	ourGen := runConfigGeneration(options)
-	skip, err := c.shouldSkipStatefulSetApply(ctx, namespace, containerName, ourGen)
+	existing, err := c.getExistingStatefulSet(ctx, namespace, containerName)
 	if err != nil {
 		return 0, err
 	}
-	if skip {
+	if skipStatefulSetApply(existing, ourGen) {
 		// Intentionally skip ensureBackendServices in the gated path: this pod's RunConfig
 		// is stale, so reconciling services here would clobber port/config fields set by
 		// the newer-generation pod under the same field manager + Force: true — the same
@@ -428,7 +445,7 @@ func (c *Client) DeployWorkload(ctx context.Context,
 	}
 
 	createdStatefulSet, err := c.applyStatefulSet(
-		ctx, namespace, containerName, containerLabels, podTemplateSpec, options, ourGen,
+		ctx, namespace, containerName, containerLabels, podTemplateSpec, options, ourGen, existing,
 	)
 	if err != nil {
 		return 0, err
@@ -453,6 +470,47 @@ func (c *Client) DeployWorkload(ctx context.Context,
 	}
 
 	return 0, nil
+}
+
+// newPodTemplate is the start of the workload pod template DeployWorkload
+// applies: the pod template patch, if any, completed by ensurePodTemplateConfig.
+func newPodTemplate(
+	patchJSON string,
+	labels map[string]string,
+	platform Platform,
+) (*corev1apply.PodTemplateSpecApplyConfiguration, error) {
+	podTemplateSpec := ensureObjectMetaApplyConfigurationExists(corev1apply.PodTemplateSpec())
+	if patchJSON != "" {
+		var err error
+		podTemplateSpec, err = applyPodTemplatePatch(podTemplateSpec, patchJSON)
+		if err != nil {
+			return nil, fmt.Errorf("failed to apply pod template patch: %w", err)
+		}
+	}
+	return ensurePodTemplateConfig(podTemplateSpec, labels, platform), nil
+}
+
+// WorkloadPodTemplate returns the workload pod template as DeployWorkload
+// builds it for the given pod template patch, pod labels, image and platform,
+// without the MCP container's command, environment variables and ports, which
+// come from the RunConfig. The operator uses it for the placeholder
+// StatefulSet it creates for the proxy-runner to apply onto, so that the
+// placeholder's pod template matches the runner's for every field the patch
+// sets.
+func WorkloadPodTemplate(
+	patchJSON string,
+	labels map[string]string,
+	image string,
+	platform Platform,
+) (*corev1apply.PodTemplateSpecApplyConfiguration, error) {
+	podTemplateSpec, err := newPodTemplate(patchJSON, labels, platform)
+	if err != nil {
+		return nil, err
+	}
+	if err := configureMCPContainer(podTemplateSpec, image, nil, false, nil, "", nil, platform); err != nil {
+		return nil, err
+	}
+	return podTemplateSpec, nil
 }
 
 // buildSortedEnvVarList converts an env var map to Kubernetes apply configurations
@@ -490,11 +548,19 @@ func (c *Client) applyStatefulSet(
 	podTemplateSpec *corev1apply.PodTemplateSpecApplyConfiguration,
 	options *runtime.DeployWorkloadOptions,
 	ourGen int64,
+	existing *appsv1.StatefulSet,
 ) (*appsv1.StatefulSet, error) {
 	if ourGen > 0 {
 		podTemplateSpec = podTemplateSpec.WithAnnotations(map[string]string{
 			RunConfigMCPServerGenerationAnnotation: strconv.FormatInt(ourGen, 10),
 		})
+	}
+	if existing != nil && existing.Spec.Template.Annotations != nil {
+		if restartedAt := existing.Spec.Template.Annotations[KubectlRestartedAtAnnotation]; restartedAt != "" {
+			podTemplateSpec = podTemplateSpec.WithAnnotations(map[string]string{
+				KubectlRestartedAtAnnotation: restartedAt,
+			})
+		}
 	}
 	statefulSetApply := appsv1apply.StatefulSet(containerName, namespace).
 		WithLabels(containerLabels).
@@ -511,43 +577,45 @@ func (c *Client) applyStatefulSet(
 	return createdStatefulSet, nil
 }
 
-// shouldSkipStatefulSetApply returns true when the existing StatefulSet is already
+func (c *Client) getExistingStatefulSet(ctx context.Context, namespace, name string) (*appsv1.StatefulSet, error) {
+	existing, err := c.client.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to get existing statefulset: %w", err)
+	}
+	return existing, nil
+}
+
+// skipStatefulSetApply returns true when the existing StatefulSet is already
 // stamped with a strictly greater MCPServer generation than ours, meaning a newer
 // proxyrunner pod has already reconciled the workload and ours would be a regression.
 // Returns false (apply as normal) when ourGen is zero or negative, when the StatefulSet
 // does not yet exist, when the annotation is absent, or when the annotation is unparsable.
-func (c *Client) shouldSkipStatefulSetApply(
-	ctx context.Context, namespace, name string, ourGen int64,
-) (bool, error) {
-	if ourGen <= 0 {
-		return false, nil
-	}
-	existing, err := c.client.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		if errors.IsNotFound(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("failed to get existing statefulset: %w", err)
+func skipStatefulSetApply(existing *appsv1.StatefulSet, ourGen int64) bool {
+	if ourGen <= 0 || existing == nil {
+		return false
 	}
 	if existing.Spec.Template.Annotations == nil {
-		return false, nil
+		return false
 	}
 	theirs := existing.Spec.Template.Annotations[RunConfigMCPServerGenerationAnnotation]
 	if theirs == "" {
-		return false, nil
+		return false
 	}
 	theirsGen, parseErr := strconv.ParseInt(theirs, 10, 64)
 	if parseErr != nil {
 		slog.Warn("unparsable mcpserver-generation annotation; proceeding with apply",
-			"sts", name, "value", theirs, "err", parseErr)
-		return false, nil
+			"sts", existing.Name, "value", theirs, "err", parseErr)
+		return false
 	}
 	if theirsGen > ourGen {
 		slog.Debug("skipping StatefulSet apply; newer MCPServer generation already applied",
-			"sts", name, "ours", ourGen, "theirs", theirsGen)
-		return true, nil
+			"sts", existing.Name, "ours", ourGen, "theirs", theirsGen)
+		return true
 	}
-	return false, nil
+	return false
 }
 
 // buildStatefulSetSpec constructs the StatefulSet spec apply configuration.
@@ -573,6 +641,10 @@ func buildStatefulSetSpec(
 // ensureBackendServices creates the headless and ClusterIP services needed by
 // HTTP-based transports (SSE, streamable-http). Both services are owned by the
 // StatefulSet so Kubernetes GC can clean them up automatically.
+//
+// blockOwnerDeletion is deliberately not set: under OwnerReferencesPermissionEnforcement
+// (enabled on OpenShift) it would require update on statefulsets/finalizers, and it only
+// matters for foreground cascading deletion, which toolhive never uses.
 func (c *Client) ensureBackendServices(
 	ctx context.Context,
 	containerName, namespace string,
@@ -586,12 +658,11 @@ func (c *Client) ensureBackendServices(
 	}
 
 	stsOwner := &metav1.OwnerReference{
-		APIVersion:         appsv1.SchemeGroupVersion.String(),
-		Kind:               "StatefulSet",
-		Name:               sts.Name,
-		UID:                sts.UID,
-		BlockOwnerDeletion: ptr.To(true),
-		Controller:         ptr.To(true),
+		APIVersion: appsv1.SchemeGroupVersion.String(),
+		Kind:       "StatefulSet",
+		Name:       sts.Name,
+		UID:        sts.UID,
+		Controller: ptr.To(true),
 	}
 
 	// Create a headless service for DNS discovery
@@ -615,7 +686,7 @@ func (c *Client) GetWorkloadInfo(ctx context.Context, workloadName string) (runt
 	// Get the statefulset
 	statefulset, err := c.client.AppsV1().StatefulSets(namespace).Get(ctx, workloadName, metav1.GetOptions{})
 	if err != nil {
-		if errors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			return runtime.ContainerInfo{}, fmt.Errorf("%w: statefulset %s not found", runtime.ErrWorkloadNotFound, workloadName)
 		}
 		return runtime.ContainerInfo{}, fmt.Errorf("failed to get statefulset %s: %w", workloadName, err)
@@ -683,7 +754,7 @@ func (c *Client) IsWorkloadRunning(ctx context.Context, workloadName string) (bo
 	// Get the statefulset
 	statefulset, err := c.client.AppsV1().StatefulSets(namespace).Get(ctx, workloadName, metav1.GetOptions{})
 	if err != nil {
-		if errors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			return false, fmt.Errorf("%w: statefulset %s not found", runtime.ErrWorkloadNotFound, workloadName)
 		}
 		return false, fmt.Errorf("failed to get statefulset %s: %w", workloadName, err)
@@ -770,7 +841,7 @@ func (c *Client) RemoveWorkload(ctx context.Context, workloadName string) error 
 	deleteOptions := metav1.DeleteOptions{}
 	err := c.client.AppsV1().StatefulSets(namespace).Delete(ctx, workloadName, deleteOptions)
 	if err != nil {
-		if errors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			// If the statefulset doesn't exist, that's fine
 			slog.Info("statefulset not found, nothing to remove", "name", workloadName)
 			return nil
@@ -949,18 +1020,18 @@ func configureContainerPorts(
 	return containerConfig, nil
 }
 
-// validatePortNumber checks if a port number is within the valid range
-func validatePortNumber(portNum int) error {
+// portToInt32 validates that a port number is within the valid range and
+// converts it to int32. The bounds check and conversion live in the same
+// function so the conversion is provably safe.
+func portToInt32(portNum int) (int32, error) {
 	if portNum < 0 || portNum > 65535 {
-		return fmt.Errorf("port number %d is out of valid range (0-65535)", portNum)
+		return 0, fmt.Errorf("port number %d is out of valid range (0-65535)", portNum)
 	}
-	return nil
+	return int32(portNum), nil
 }
 
 // createServicePortConfig creates a service port configuration for a given port number
-func createServicePortConfig(portNum int) *corev1apply.ServicePortApplyConfiguration {
-	//nolint:gosec // G115: Safe int->int32 conversion, range is checked in validatePortNumber
-	portInt32 := int32(portNum)
+func createServicePortConfig(portInt32 int32) *corev1apply.ServicePortApplyConfiguration {
 	return corev1apply.ServicePort().
 		WithName(fmt.Sprintf("port-%d", portInt32)).
 		WithPort(portInt32).
@@ -979,15 +1050,13 @@ func processExposedPorts(
 			return err
 		}
 
-		if err := validatePortNumber(portNum); err != nil {
+		portInt32, err := portToInt32(portNum)
+		if err != nil {
 			return err
 		}
-
-		//nolint:gosec // G115: Safe int->int32 conversion, range is checked in validatePortNumber
-		portInt32 := int32(portNum)
 		// Add port if not already in the map
 		if _, exists := portMap[portInt32]; !exists {
-			portMap[portInt32] = createServicePortConfig(portNum)
+			portMap[portInt32] = createServicePortConfig(portInt32)
 		}
 	}
 	return nil
@@ -1014,33 +1083,26 @@ func createServicePorts(options *runtime.DeployWorkloadOptions) ([]*corev1apply.
 			return nil, err
 		}
 
-		if err := validatePortNumber(portNum); err != nil {
+		portInt32, err := portToInt32(portNum)
+		if err != nil {
 			return nil, err
 		}
-
-		//nolint:gosec // G115: Safe int->int32 conversion, range is checked in validatePortNumber
-		portInt32 := int32(portNum)
 		servicePort := portMap[portInt32]
 		if servicePort == nil {
 			// Create new service port if not in map
-			servicePort = createServicePortConfig(portNum)
+			servicePort = createServicePortConfig(portInt32)
 		}
 
 		// If there are bindings with a host port, use the first one as node port
 		if len(bindings) > 0 && bindings[0].HostPort != "" {
-			hostPort, err := strconv.Atoi(bindings[0].HostPort)
+			hostPort, err := strconv.ParseInt(bindings[0].HostPort, 10, 32)
 			if err == nil && hostPort >= 30000 && hostPort <= 32767 {
 				// NodePort must be in range 30000-32767
-				// Safe to convert to int32 since we've verified the range (30000-32767)
-				// which is well within int32 range (-2,147,483,648 to 2,147,483,647)
-				//nolint:gosec // G109: Safe int->int32 conversion, range is checked above
-				nodePort := int32(hostPort)
-				servicePort = servicePort.WithNodePort(nodePort)
+				servicePort = servicePort.WithNodePort(int32(hostPort))
 			}
 		}
 
-		//nolint:gosec // G115: Safe int->int32 conversion, range is checked above
-		portMap[int32(portNum)] = servicePort
+		portMap[portInt32] = servicePort
 	}
 
 	// Convert map to slice
@@ -1132,7 +1194,6 @@ func (c *Client) applyService(
 			WithKind(owner.Kind).
 			WithName(owner.Name).
 			WithUID(owner.UID).
-			WithBlockOwnerDeletion(true).
 			WithController(true))
 	}
 

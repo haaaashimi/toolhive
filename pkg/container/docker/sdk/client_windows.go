@@ -29,6 +29,9 @@ const (
 
 	// PodmanDesktopWindowsPipePath is the Podman Desktop named pipe path on Windows
 	PodmanDesktopWindowsPipePath = `\\.\pipe\podman-api`
+
+	// KiriWindowsPipePath is the Kiri named pipe path on Windows
+	KiriWindowsPipePath = `\\.\pipe\kiri`
 )
 
 // Windows named pipe connection timeout
@@ -52,8 +55,9 @@ func newPlatformClient(pipePath string) (*http.Client, []mobyclient.Opt) {
 	// default in the new client, so it no longer needs to be requested
 	// explicitly.
 	opts := []mobyclient.Opt{
-		mobyclient.WithHTTPClient(httpClient),
+		// Configure the host before installing a potentially wrapped Podman transport.
 		mobyclient.WithHost("npipe://" + pipePath),
+		mobyclient.WithHTTPClient(httpClient),
 	}
 
 	return httpClient, opts
@@ -62,7 +66,7 @@ func newPlatformClient(pipePath string) (*http.Client, []mobyclient.Opt) {
 // findPlatformContainerSocket finds container pipe paths on Windows. Returns
 // a slice for parity with the Unix implementation, but Windows only ever has
 // one candidate per runtime type (the well-known named pipe).
-func findPlatformContainerSocket(rt runtime.Type) ([]string, runtime.Type, error) {
+func findPlatformContainerSocket(rt runtime.Type, overrides runtime.SocketConfig) ([]string, runtime.Type, error) {
 	// First check for custom socket paths via environment variables
 	if customPipePath := os.Getenv(PodmanSocketEnv); customPipePath != "" {
 		//nolint:gosec // G706: pipe path from trusted environment variable
@@ -92,6 +96,37 @@ func findPlatformContainerSocket(rt runtime.Type) ([]string, runtime.Type, error
 		return []string{customPipePath}, runtime.TypeDocker, nil
 	}
 
+	if customPipePath := os.Getenv(KiriSocketEnv); customPipePath != "" {
+		//nolint:gosec // G706: pipe path from trusted environment variable
+		slog.Debug("using Kiri pipe from env", "path", customPipePath)
+		ctx, cancel := context.WithTimeout(context.Background(), pipeConnectionTimeout)
+		defer cancel()
+		conn, err := winio.DialPipeContext(ctx, customPipePath)
+		if err != nil {
+			return nil, runtime.TypeKiri, fmt.Errorf("invalid Kiri pipe path: %w", err)
+		}
+		conn.Close()
+		return []string{customPipePath}, runtime.TypeKiri, nil
+	}
+
+	// Next, the config file override for this runtime. It only applies to its
+	// own runtime, so a stale podman_socket does not stop Docker discovery.
+	// Colima is not supported on Windows, so colima_socket is ignored.
+	if rt != runtime.TypeColima {
+		if configPipePath := overrides.SocketFor(rt); configPipePath != "" {
+			//nolint:gosec // G706: pipe path from the user's own config file
+			slog.Debug("using pipe from config", "runtime", rt, "path", configPipePath)
+			ctx, cancel := context.WithTimeout(context.Background(), pipeConnectionTimeout)
+			defer cancel()
+			conn, err := winio.DialPipeContext(ctx, configPipePath)
+			if err != nil {
+				return nil, rt, fmt.Errorf("invalid %s pipe path from config: %w", rt, err)
+			}
+			_ = conn.Close() // the dial only probes reachability; a close error is irrelevant
+			return []string{configPipePath}, rt, nil
+		}
+	}
+
 	if rt == runtime.TypePodman {
 		// Try Podman named pipe with timeout
 		ctx, cancel := context.WithTimeout(context.Background(), pipeConnectionTimeout)
@@ -116,6 +151,20 @@ func findPlatformContainerSocket(rt runtime.Type) ([]string, runtime.Type, error
 			return []string{DockerDesktopWindowsPipePath}, runtime.TypeDocker, nil
 		}
 		slog.Debug("failed to connect to Docker pipe", "path", DockerDesktopWindowsPipePath, "error", err)
+	}
+
+	if rt == runtime.TypeKiri {
+		// Try Kiri named pipe with timeout. Kiri serves the Docker Engine API
+		// on a Windows named pipe.
+		ctx, cancel := context.WithTimeout(context.Background(), pipeConnectionTimeout)
+		defer cancel()
+		conn, err := winio.DialPipeContext(ctx, KiriWindowsPipePath)
+		if err == nil {
+			slog.Debug("found Kiri pipe", "path", KiriWindowsPipePath)
+			conn.Close()
+			return []string{KiriWindowsPipePath}, runtime.TypeKiri, nil
+		}
+		slog.Debug("failed to connect to Kiri pipe", "path", KiriWindowsPipePath, "error", err)
 	}
 
 	return nil, "", ErrRuntimeNotFound

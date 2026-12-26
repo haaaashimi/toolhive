@@ -66,7 +66,7 @@ func TestTransparentProxy_ReadTimeoutConfigured(t *testing.T) {
 				"127.0.0.1", 0, backend.URL,
 				nil, nil, nil,
 				false, false, "sse",
-				nil, nil, "", false,
+				nil, nil, nil, "", false,
 				nil,
 				tt.opts...,
 			)
@@ -103,7 +103,7 @@ func TestTransparentProxy_SlowBodyUploadTerminatedByReadTimeout(t *testing.T) {
 		"127.0.0.1", 0, backend.URL,
 		nil, nil, nil,
 		false, false, "sse",
-		nil, nil, "", false,
+		nil, nil, nil, "", false,
 		nil,
 		WithReadTimeout(readTimeout),
 	)
@@ -123,7 +123,7 @@ func TestTransparentProxy_SlowBodyUploadTerminatedByReadTimeout(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.ContentLength = int64(body.total)
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Transport: newTestTransport(t), Timeout: 10 * time.Second}
 	start := time.Now()
 	resp, err := client.Do(req)
 	elapsed := time.Since(start)

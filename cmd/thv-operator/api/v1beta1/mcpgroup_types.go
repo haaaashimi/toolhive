@@ -31,6 +31,8 @@ type MCPGroupStatus struct {
 	Servers []string `json:"servers,omitempty"`
 
 	// ServerCount is the number of MCPServers
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	ServerCount int32 `json:"serverCount,omitempty"`
 
@@ -40,6 +42,8 @@ type MCPGroupStatus struct {
 	RemoteProxies []string `json:"remoteProxies,omitempty"`
 
 	// RemoteProxyCount is the number of MCPRemoteProxies
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	RemoteProxyCount int32 `json:"remoteProxyCount,omitempty"`
 
@@ -49,6 +53,8 @@ type MCPGroupStatus struct {
 	Entries []string `json:"entries,omitempty"`
 
 	// EntryCount is the number of MCPServerEntries
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	EntryCount int32 `json:"entryCount,omitempty"`
 
@@ -89,8 +95,9 @@ const (
 //+kubebuilder:storageversion
 //+kubebuilder:subresource:status
 //+kubebuilder:metadata:labels=toolhive.stacklok.dev/auto-migrate-storage-version=true
-//+kubebuilder:resource:shortName=mcpg;mcpgroup,categories=toolhive
+//+kubebuilder:resource:shortName=mcpg,categories=toolhive
 //+kubebuilder:printcolumn:name="Servers",type="integer",JSONPath=".status.serverCount"
+//+kubebuilder:printcolumn:name="Proxies",type="integer",JSONPath=".status.remoteProxyCount"
 //+kubebuilder:printcolumn:name="Phase",type="string",JSONPath=".status.phase"
 //+kubebuilder:printcolumn:name="Checked",type="string",JSONPath=".status.conditions[?(@.type=='MCPServersChecked')].status"
 //+kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"

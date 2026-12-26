@@ -103,7 +103,7 @@ A **proxy** is the component that sits between MCP clients and MCP servers, forw
 - Apply middleware chain
 - Handle sessions
 - Forward requests/responses
-- Health checking (for containers)
+- Health checking (always for containers; on by default for remote servers)
 - Expose telemetry and auth info endpoints
 
 **Implementation:**
@@ -125,8 +125,9 @@ A **proxy** is the component that sits between MCP clients and MCP servers, forw
 - **MCP Parser** (`mcp-parser`) - JSON-RPC parsing
 - **Tool Filter** (`tool-filter`) - Filter and override tools in `tools/list` responses
 - **Tool Call Filter** (`tool-call-filter`) - Validate and map `tools/call` requests
+- **Instructions** (`instructions`) - Set the instructions of `initialize` and `server/discover` results
 - **Rate Limit** (`ratelimit`) - Per-client request rate limiting
-- **Usage Metrics** (`usagemetrics`) - Anonymous usage metrics for ToolHive development (opt-out: `thv config usage-metrics disable`)
+- **Usage Metrics** (`usagemetrics`) - Anonymous usage metrics for ToolHive development, also reported by vMCP; the fields are listed in the [middleware docs](../middleware.md#6-usage-metrics-middleware) (opt-out: `thv config usage-metrics disable`)
 - **Telemetry** (`telemetry`) - OpenTelemetry instrumentation
 - **Authorization** (`authorization`) - Cedar policy evaluation
 - **Audit** (`audit`) - Request logging
@@ -154,7 +155,7 @@ Middleware is applied in reverse configuration order, and the chain composed for
 - **Networking**: `host`, `port`, `targetPort`, `targetHost`, `isolateNetwork`, `proxyMode`
 - **Security**: `permissionProfile`, `secrets`, `oidcConfig`, `authzConfig`, `trustProxyHeaders`
 - **Observability**: `auditConfig`, `telemetryConfig`, `debug`
-- **Customization**: `envVars`, `volumes`, `toolsFilter`, `toolsOverride`, `ignoreConfig`
+- **Customization**: `envVars`, `volumes`, `toolsFilter`, `toolsOverride`, `instructions`, `ignoreConfig`
 - **Organization**: `group`, `containerLabels`
 - **Middleware**: `middlewareConfigs` - Dynamic middleware chain configuration
 - **Remote servers**: `remoteURL`, `remoteAuthConfig`
@@ -187,7 +188,7 @@ A **permission profile** defines security boundaries for MCP servers:
    - Mount declaration formats: `path`, `host:container`, `scheme://resource:container-path`
 
 2. **Network Access**:
-   - `outbound.insecure_allow_all` - Allow all outbound connections
+   - `outbound.insecure_allow_all` - Allow outbound connections to any host, including private networks; with network isolation, loopback, link-local, cloud metadata addresses and the container runtime's own networks are refused (see [Private and metadata destinations](05-runconfig-and-permissions.md#private-and-metadata-destinations))
    - `outbound.allow_host` - Whitelist specific hosts
    - `outbound.allow_port` - Whitelist specific ports
    - `inbound.allow_host` - Whitelist inbound connections
@@ -374,7 +375,7 @@ A **session** tracks state for MCP client connections, particularly for transpor
 **Implementation:**
 - Session manager: `pkg/transport/session/manager.go`
 - Session implementations: `pkg/transport/session/sse_session.go`, `streamable_session.go`, `proxy_session.go`
-- Storage abstraction: `pkg/transport/session/storage.go`
+- Storage abstraction: `pkg/transport/session/types/types.go`
 
 **Related concepts:** Transport, Proxy
 
@@ -387,7 +388,8 @@ A **runtime** is an abstraction over container orchestration systems. It provide
 1. **Docker Runtime**: Docker Engine API
 2. **Podman Runtime**: Podman socket API
 3. **Colima Runtime**: Docker-compatible (uses Docker runtime)
-4. **Kubernetes Runtime**: Kubernetes API (StatefulSets)
+4. **Apple Container Runtime**: Apple's macOS native `container` CLI (`apple/container` 1.0+, Apple Silicon)
+5. **Kubernetes Runtime**: Kubernetes API (StatefulSets)
 
 **Runtime interface:**
 - `DeployWorkload` - Create and start workload
@@ -403,12 +405,16 @@ A **runtime** is an abstraction over container orchestration systems. It provide
 Runtimes are registered with a numeric `Priority` (lower wins) in the runtime registry (`pkg/container/runtime/registry.go`). Today the registered runtimes are:
 
 - **Docker runtime** (`Priority: 100`, registered in `pkg/container/docker/register.go`) — covers Docker, Podman, Colima, Rancher Desktop, and OrbStack via per-runtime socket discovery (Podman → Docker → Colima).
+- **Apple container runtime** (`Priority: 150`, registered in `pkg/container/apple/register.go` on `darwin`) — passively detects Apple Silicon (`arm64`), `container` CLI v1.0+, and a running daemon (`container system status`), or can be selected explicitly with `TOOLHIVE_RUNTIME=apple`. Requires macOS 26+ for `--isolate-network` custom `--internal` (`vmnet` `hostOnly`) networks (note: `hostOnly` blocks direct internet egress and `127.0.0.1` host listeners, while host services bound to `0.0.0.0` remain directly reachable on the internal network's gateway IP). Run live hardware tests on Apple Silicon macOS with `task test-integration-apple-container`.
 - **Kubernetes runtime** (`Priority: 200`, registered in `pkg/container/kubernetes/register.go`) — activated when running in-cluster (via `KUBERNETES_SERVICE_HOST`) or when `TOOLHIVE_RUNTIME=kubernetes` is set.
+
+`pkg/container` does not import any runtime: the ToolHive binaries blank-import `pkg/container/builtin`, which registers the built-in runtimes (Docker, Kubernetes, and on macOS, Apple container). Library embedders must import it or a single runtime package such as `pkg/container/docker`.
 
 **Implementation:**
 - Interface: `pkg/container/runtime/types.go`
-- Registry: `pkg/container/runtime/registry.go`
+- Registry: `pkg/container/runtime/registry.go` (and `pkg/container/images/manager_registry.go` for runtime-aligned image managers)
 - Docker SDK factory and socket discovery: `pkg/container/docker/sdk/factory.go`, `pkg/container/docker/sdk/client_unix.go`
+- Apple container runtime: `pkg/container/apple/`
 - Detection: `pkg/container/runtime/types.go`
 
 **Related concepts:** Deployer, Workload, Container
@@ -472,7 +478,28 @@ A **skill** is an Agent Skill -- a markdown-based instruction set (SKILL.md) tha
 
 **For architecture details**, see [Skills System](12-skills-system.md).
 
-**Related concepts:** Registry, Group, Client
+**Related concepts:** Registry, Group, Client, AI-tool Plugin
+
+### AI-tool Plugin
+
+An **AI-tool plugin** is a versioned bundle for AI clients, described by
+`.claude-plugin/plugin.json`. It can contain commands, agents, skills, hooks,
+and MCP or LSP server declarations. A plugin can therefore contain skills, but
+a skill remains an independently installable single instruction component.
+Neither is a ToolHive extension or an MCP server workload.
+
+ToolHive resolves plugins from git, OCI, or a registry name; materializes the
+complete source tree into supported clients; and manages user- or project-scope
+installations. Client capability lists describe which components a client
+loads, not which files ToolHive extracts. Plugin-declared MCP and LSP servers
+are not managed by ToolHive's workload lifecycle.
+
+**Implementation:** `pkg/plugins/`, with client adapters in
+`pkg/plugins/adapters/` and CLI commands under `cmd/thv/app/ai_plugin*.go`.
+
+**For architecture details**, see [Plugins System](14-plugins-system.md).
+
+**Related concepts:** Skill, Registry, Group, Client, Workload
 
 ## Verbs (Actions)
 
@@ -513,7 +540,7 @@ A **skill** is an Agent Skill -- a markdown-based instruction set (SKILL.md) tha
 **Proxy** forwards MCP traffic between clients and servers while applying middleware.
 
 **Proxy types:**
-- **Transparent**: Forwards HTTP without parsing
+- **Transparent**: Validates MCP POST envelopes destined for the backend and forwards HTTP without reserializing the envelope
 - **Protocol-specific**: Parses and translates messages
 
 **Proxy operations:**
@@ -653,12 +680,25 @@ permit(
 - List operations (tools, resources, prompts)
 - Notification events (MCP notifications, ping, logging, completion)
 - Generic fallback events (unrecognized MCP requests, HTTP requests)
+- Authorization server events (`auth_server.*`): the embedded auth server's
+  token endpoint grants, logins and user creation, the open endpoints
+  (client registration, authorization starts and refusals, consent
+  decisions, device authorization requests), device-flow approval, upstream
+  token refresh and the refresh guard's revocations. The auth server's
+  handlers, its upstream token refresher and its refresh guard write them
+  through the `authaudit.Auditor` interface (`pkg/authserver/authaudit`,
+  which imports only toolhive-core and the standard library).
+  `audit.AuthServerAuditor` implements it, and the runner and the vMCP build
+  one from the same audit config as the middleware, so they reach the same log
 
-See `pkg/audit/mcp_events.go` for complete list of event types.
+See `pkg/audit/mcp_events.go` and `pkg/audit/authserver_events.go` for the
+complete list of event types.
 
 **Event data:**
 - Timestamp, source, outcome
 - Subjects (user, session)
+- Delegation chain (`delegation`) — RFC 8693 `act` claim hops (issuer/subject
+  pairs), outermost first, when the caller used a delegated token
 - Target (endpoint, method, resource)
 - Request/response data (configurable)
 - Duration and metadata
@@ -667,6 +707,9 @@ See `pkg/audit/mcp_events.go` for complete list of event types.
 - Audit middleware: `pkg/audit/middleware.go`
 - Event types: `pkg/audit/event.go`, `pkg/audit/mcp_events.go`
 - Auditor: `pkg/audit/auditor.go`
+- Auth server auditor: `pkg/audit/authserver_auditor.go`, implementing
+  `authaudit.Auditor` from `pkg/authserver/authaudit`, which defines the
+  event types that `pkg/audit/authserver_events.go` re-exports
 - Config: `pkg/audit/config.go`
 
 **Related concepts:** Middleware, Authorization, Parse
@@ -809,11 +852,12 @@ Registry
 | **Permission Profile** | Security policy (filesystem, network, privileges) |
 | **Group** | Logical collection of related MCP servers |
 | **Virtual MCP Server** | Aggregates multiple MCP servers into unified interface |
-| **Registry** | Catalog of MCP server definitions |
+| **Registry** | Catalog of MCP server, Agent Skill, and AI-tool plugin definitions |
 | **Session** | State tracking for MCP connections |
 | **Runtime** | Abstraction over container systems |
 | **Client** | Application that uses MCP servers |
-| **Skill** | Agent Skill (SKILL.md) extending AI assistant capabilities |
+| **Skill** | One Agent Skill (`SKILL.md`) extending AI assistant capabilities |
+| **AI-tool Plugin** | Manifest-based bundle of multiple AI-client components |
 | **Deploy** | Create and start a workload |
 | **Proxy** (verb) | Forward traffic with middleware |
 | **Attach** | Connect to container stdin/stdout |
@@ -833,3 +877,5 @@ Registry
 - [RunConfig and Permissions](05-runconfig-and-permissions.md) - Configuration schema
 - [Middleware](../middleware.md) - Middleware system
 - [Virtual MCP Server Architecture](10-virtual-mcp-architecture.md) - vMCP aggregation details
+- [Skills System](12-skills-system.md) - Agent Skill architecture
+- [Plugins System](14-plugins-system.md) - AI-tool plugin architecture

@@ -5,7 +5,6 @@ package origin
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -175,27 +174,36 @@ func TestOriginMiddleware_MultipleOriginHeadersRejected(t *testing.T) {
 
 // assertForbiddenJSONRPC validates that rec carries a 403 with a canonical
 // JSON-RPC error body and that the inner handler was never invoked.
+//
+// The JSONEq below already catches an extra "id":null (it wouldn't match the
+// expected body), so the explicit key-absence check that follows is
+// belt-and-suspenders -- kept because it names the failure directly, whereas
+// a JSONEq diff would just show an unexpected field.
 func assertForbiddenJSONRPC(t *testing.T, rec *httptest.ResponseRecorder, nextCalled bool) {
 	t.Helper()
 	assert.False(t, nextCalled, "next handler must NOT be invoked")
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 	assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+	assert.JSONEq(t, `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Origin not allowed"}}`, rec.Body.String())
 
-	body, err := io.ReadAll(rec.Body)
-	require.NoError(t, err)
-	var parsed struct {
-		JSONRPC string `json:"jsonrpc"`
-		Error   struct {
-			Code    int64  `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-		ID any `json:"id"`
-	}
-	require.NoError(t, json.Unmarshal(body, &parsed))
-	assert.Equal(t, "2.0", parsed.JSONRPC)
-	assert.Equal(t, jsonRPCCodeInvalidRequest, parsed.Error.Code)
-	assert.Equal(t, "Origin not allowed", parsed.Error.Message)
-	assert.Nil(t, parsed.ID)
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &parsed))
+	_, hasID := parsed["id"]
+	assert.False(t, hasID, "forbidden body must omit \"id\" entirely, never send it as null")
+}
+
+// TestForbiddenBodyFallback verifies the hand-written fallback literal used
+// when json.Marshal fails (unreachable in practice with static map types, so
+// this is the only path that exercises it) has the same shape as the
+// marshaled body: no "id" key, never "null".
+func TestForbiddenBodyFallback(t *testing.T) {
+	t.Parallel()
+	assert.JSONEq(t, `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Origin not allowed"}}`, forbiddenBodyFallback)
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(forbiddenBodyFallback), &parsed))
+	_, hasID := parsed["id"]
+	assert.False(t, hasID, "fallback body must omit \"id\" entirely, never send it as null")
 }
 
 func TestNewHandler_RejectsDisallowedOrigin(t *testing.T) {
@@ -212,6 +220,67 @@ func TestNewHandler_RejectsDisallowedOrigin(t *testing.T) {
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusForbidden, rec.Code)
+}
+
+// TestNewBrowserGuard covers the strict guard used by the management API and
+// the LLM proxy. Unlike NewHandler, an empty allowlist rejects every Origin,
+// and an Origin-less request is rejected when Sec-Fetch-Site says a browser
+// sent it from another site (GHSA-5rmv-vp45-994h, GHSA-9x86-xxq3-6xmj).
+// Non-browser clients send neither header and pass.
+func TestNewBrowserGuard(t *testing.T) {
+	t.Parallel()
+	loopback := []string{"http://127.0.0.1:8080", "http://localhost:8080"}
+	tests := []struct {
+		name          string
+		allowed       []string
+		origins       []string
+		secFetchSite  string
+		wantPermitted bool
+	}{
+		{name: "non-browser client, no headers", allowed: loopback, wantPermitted: true},
+		{name: "non-browser client, empty allowlist", wantPermitted: true},
+		{name: "typed URL navigation", allowed: loopback, secFetchSite: "none", wantPermitted: true},
+		{name: "same-origin GET without Origin", allowed: loopback, secFetchSite: "same-origin", wantPermitted: true},
+		{name: "allowlisted Origin", allowed: loopback, origins: []string{"http://localhost:8080"},
+			secFetchSite: "same-origin", wantPermitted: true},
+		{name: "allowlisted cross-site UI", allowed: []string{"https://ui.example"},
+			origins: []string{"https://ui.example"}, secFetchSite: "cross-site", wantPermitted: true},
+		{name: "cross-site request without Origin", allowed: loopback, secFetchSite: "cross-site"},
+		{name: "same-site request without Origin", allowed: loopback, secFetchSite: "same-site"},
+		{name: "cross-site value is case-insensitive", allowed: loopback, secFetchSite: "Cross-Site"},
+		{name: "cross-site without Origin, empty allowlist", secFetchSite: "cross-site"},
+		{name: "foreign Origin", allowed: loopback, origins: []string{"https://evil.example"}},
+		{name: "any Origin with empty allowlist", origins: []string{"http://127.0.0.1:8080"}},
+		{name: "null Origin", allowed: loopback, origins: []string{"null"}},
+		{name: "multiple Origin headers", allowed: loopback,
+			origins: []string{"http://localhost:8080", "http://localhost:8080"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var nextCalled bool
+			handler := NewBrowserGuard(tc.allowed)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				nextCalled = true
+				w.WriteHeader(http.StatusOK)
+			}))
+			req := httptest.NewRequest(http.MethodGet, "/api/v1beta/workloads", nil)
+			for _, o := range tc.origins {
+				req.Header.Add("Origin", o)
+			}
+			if tc.secFetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if tc.wantPermitted {
+				assert.True(t, nextCalled, "next handler must be invoked")
+				assert.Equal(t, http.StatusOK, rec.Code)
+				return
+			}
+			assertForbiddenJSONRPC(t, rec, nextCalled)
+		})
+	}
 }
 
 func TestCreateMiddleware_Factory(t *testing.T) {
@@ -375,5 +444,41 @@ func TestResolveAllowedOrigins(t *testing.T) {
 			got := ResolveAllowedOrigins(tc.host, tc.port, tc.explicit)
 			assert.Equal(t, tc.want, got)
 		})
+	}
+}
+
+func TestValidateOrigin(t *testing.T) {
+	t.Parallel()
+
+	valid := []string{
+		"https://toolhive.example.com",
+		"http://localhost:8080",
+		"http://127.0.0.1:8080",
+		"http://[::1]:8080",
+		"HTTPS://Toolhive.Example.com",
+		"https://toolhive.example.com/",
+	}
+	for _, o := range valid {
+		assert.NoError(t, ValidateOrigin(o), o)
+	}
+
+	invalid := map[string]string{
+		"":                                  "empty origin",
+		"null":                              "not supported",
+		"*":                                 "not supported",
+		"toolhive.example.com":              "scheme must be http or https",
+		"ftp://toolhive.example.com":        "scheme must be http or https",
+		"https://":                          "missing host",
+		"https://user@toolhive.example.com": "userinfo",
+		"https://toolhive.example.com/ui":   "path, query or fragment",
+		"https://toolhive.example.com?x=1":  "path, query or fragment",
+		"https://toolhive.example.com#top":  "path, query or fragment",
+		"http://localhost:port":             "not a URL",
+	}
+	for o, want := range invalid {
+		err := ValidateOrigin(o)
+		if assert.Error(t, err, o) {
+			assert.Contains(t, err.Error(), want, o)
+		}
 	}
 }

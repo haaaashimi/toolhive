@@ -3,7 +3,9 @@
 
 package storage
 
-import "fmt"
+import (
+	"fmt"
+)
 
 // Key type constants for Redis storage.
 // These define the different types of data stored in Redis.
@@ -14,11 +16,26 @@ const (
 	// KeyTypeRefresh is the key type for refresh tokens.
 	KeyTypeRefresh = "refresh"
 
+	// KeyTypeRotatedRefresh is the key type for the tombstone left behind when
+	// a refresh token is rotated. It holds the request ID, client ID and
+	// rotation time, and expires with the rotated token's row. Presenting the
+	// token again is refresh token reuse.
+	KeyTypeRotatedRefresh = "rotated_refresh"
+
+	// KeyTypeRevokedGrant is the key type for the marker that records reuse
+	// was detected on a grant, keyed by request ID. A live refresh token of a
+	// marked grant is refused on first use. The marker outlives every refresh
+	// token the grant can still have (see RevokedGrantTTL).
+	KeyTypeRevokedGrant = "revoked_grant"
+
 	// KeyTypeAuthCode is the key type for authorization codes.
 	KeyTypeAuthCode = "authcode"
 
 	// KeyTypePKCE is the key type for PKCE requests.
 	KeyTypePKCE = "pkce"
+
+	// KeyTypePKCEChallenge is the key type for PKCE code_challenge replay markers (RFC 9700 §2.1.1).
+	KeyTypePKCEChallenge = "pkce:challenge"
 
 	// KeyTypeClient is the key type for OAuth clients.
 	KeyTypeClient = "client"
@@ -33,13 +50,35 @@ const (
 	KeyTypeUpstream = "upstream"
 
 	// KeyTypePending is the key type for pending authorizations.
-	KeyTypePending = "pending"
+	KeyTypePending        = "pending"
+	KeyTypeConsentSession = "consent:session"
+	KeyTypeClientApproval = "consent:approval"
+
+	// KeyTypeDeviceCode is the key type for RFC 8628 device authorization
+	// requests, keyed by device_code.
+	KeyTypeDeviceCode = "device"
+
+	// KeyTypeDeviceUserCode is the key type for the user_code -> device_code
+	// secondary index used by the verification page.
+	KeyTypeDeviceUserCode = "device:usercode"
+
+	// KeyTypePendingDeviceLogin is the key type for pending device-flow
+	// verification-page logins awaiting the upstream IDP callback.
+	KeyTypePendingDeviceLogin = "pending:device"
+
+	// KeyTypePendingDeviceConfirmation is the key type for resolved
+	// device-flow logins awaiting an explicit Approve/Deny decision at the
+	// verification page.
+	KeyTypePendingDeviceConfirmation = "pending:device:confirm"
 
 	// KeyTypeInvalidated is the key type for invalidated authorization codes.
 	KeyTypeInvalidated = "invalidated"
 
 	// KeyTypeJWT is the key type for client assertion JWTs.
 	KeyTypeJWT = "jwt"
+
+	// KeyTypeAssertionJWT is the key type for consumed assertion JWTs.
+	KeyTypeAssertionJWT = "assertion-jwt"
 
 	// KeyTypeReqIDAccess is the key type for request ID to access token mappings.
 	KeyTypeReqIDAccess = "reqid:access"
@@ -59,11 +98,23 @@ const (
 	// KeyTypeUserProviders is the key type for user to provider identity reverse lookups.
 	KeyTypeUserProviders = "user:providers"
 
+	// KeyTypeDCRClientIdx is the key type for the sorted set of client IDs
+	// counted against the DCR client cap, each scored by its expiry in Unix
+	// milliseconds. It is a single key per prefix, so it shares the client
+	// rows' hash slot and one Lua script can update both on Redis Cluster.
+	// The name deliberately does not match the "client:*" scan pattern.
+	KeyTypeDCRClientIdx = "client-idx"
+
 	// KeyTypeDCR is the key type for RFC 7591 Dynamic Client Registration credentials
 	// persisted by an authserver upstream-DCR resolver. Distinct from KeyTypeClient,
 	// which holds the authserver's *own* OAuth clients — DCR entries are credentials
 	// that *this* authserver registered against an *upstream* authorization server.
 	KeyTypeDCR = "dcr"
+
+	// KeyTypeExchangeGrant is the key type for the HASH holding the server-side
+	// record behind a refresh token issued through token exchange, keyed by the
+	// token's HMAC signature.
+	KeyTypeExchangeGrant = "xgrant"
 )
 
 // DeriveKeyPrefix creates the key prefix from the Kubernetes namespace and MCP server name.
@@ -77,75 +128,4 @@ const (
 // the same slot, enabling atomic multi-key operations like token revocation.
 func DeriveKeyPrefix(namespace, name string) string {
 	return fmt.Sprintf("thv:auth:{%s:%s}:", namespace, name)
-}
-
-// redisKey generates a Redis key with the given prefix, type, and ID.
-// The resulting format is "{prefix}{keyType}:{id}". This assumes the id does not
-// contain colons; callers that need colon-safe keys should use redisProviderKey
-// which uses a length-prefixed format. In practice, IDs passed here are UUIDs,
-// opaque token signatures, or system-generated identifiers that do not contain colons.
-func redisKey(prefix, keyType, id string) string {
-	return fmt.Sprintf("%s%s:%s", prefix, keyType, id)
-}
-
-// redisProviderKey generates a Redis key for provider identities.
-// Uses length-prefixed format to handle colons in provider IDs/subjects.
-func redisProviderKey(prefix, providerID, providerSubject string) string {
-	return fmt.Sprintf("%s%s:%d:%s:%s", prefix, KeyTypeProvider, len(providerID), providerID, providerSubject)
-}
-
-// redisDCRKey generates a Redis key for a DCR credential entry, identifying the
-// (Issuer, UpstreamID, RedirectURI, ScopesHash) tuple that DCRKey canonicalises.
-//
-// Format: "{prefix}dcr:<len(issuer)>:<issuer>:<len(upstream_id)>:<upstream_id>:<len(redirect_uri)>:<redirect_uri>:<scopes_hash>"
-//
-// The first three segments are length-prefixed to handle colons in UpstreamID
-// and RedirectURI (and, for symmetry, Issuer) without ambiguity, mirroring
-// redisProviderKey. ScopesHash is expected to be a SHA-256 hex digest produced
-// by storage.ScopesHash — only [0-9a-f] and never colon-bearing — so it is
-// appended without a length prefix. The format is robust for that domain;
-// validateDCRCredentialsForStore (called by every Store path) already
-// rejects an empty ScopesHash, and callers are required to compute the hash
-// via storage.ScopesHash. Length-prefix collision-safety is preserved on
-// the leading segments either way.
-//
-// The UpstreamID segment (issue #5823) means two upstreams that share the
-// consumer's Issuer and RedirectURI but differ only by their authorization
-// server no longer map to the same Redis key. Adding it changes the key
-// format, so entries written by an older binary (without the segment) will
-// miss on lookup and be harmlessly re-registered under the new key. Orphaned
-// old rows self-evict only when the upstream asserted an RFC 7591 §3.2.1
-// client_secret_expires_at (StoreDCRCredentials sets a matching Redis TTL for
-// those); entries for non-expiring secrets — the common §3.2.1 "never" case —
-// carry no TTL and persist indefinitely, so they require manual cleanup.
-// There is no automated one-shot migration for this key-format change today.
-//
-// The public-vs-confidential client distinction is intentionally NOT
-// encoded here — see DCRKey's doc for the rationale. Today's two consumers
-// register on disjoint RedirectURI address spaces (AS-origin vs RFC 8252
-// loopback) so the persisted key cannot collide across profiles. A future
-// consumer that defaults its RedirectURI into either space would need to
-// add the distinguishing component back to the key format alongside an
-// explicit migration story for existing Redis-cached entries.
-func redisDCRKey(prefix string, key DCRKey) string {
-	return fmt.Sprintf("%s%s:%d:%s:%d:%s:%d:%s:%s",
-		prefix, KeyTypeDCR,
-		len(key.Issuer), key.Issuer,
-		len(key.UpstreamID), key.UpstreamID,
-		len(key.RedirectURI), key.RedirectURI,
-		key.ScopesHash)
-}
-
-// redisUpstreamKey generates a Redis key for a per-provider upstream token entry.
-// Format: "{prefix}upstream:{sessionID}:{providerName}"
-// This enables storing tokens from multiple upstream providers per session.
-func redisUpstreamKey(prefix, sessionID, providerName string) string {
-	return fmt.Sprintf("%s%s:%s:%s", prefix, KeyTypeUpstream, sessionID, providerName)
-}
-
-// redisSetKey generates a Redis key for a set that tracks multiple items.
-// Used for secondary indexes like request ID -> token signature mappings.
-// Same colon assumption as redisKey: the id must not contain colons.
-func redisSetKey(prefix, keyType, id string) string {
-	return fmt.Sprintf("%s%s:%s", prefix, keyType, id)
 }

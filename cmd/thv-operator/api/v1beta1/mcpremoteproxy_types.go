@@ -6,6 +6,8 @@ package v1beta1
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 )
 
 // HeaderForwardConfig defines header forward configuration for remote servers.
@@ -39,6 +41,7 @@ type HeaderFromSecret struct {
 // MCPRemoteProxySpec defines the desired state of MCPRemoteProxy
 //
 // +kubebuilder:validation:XValidation:rule="!(has(self.authzConfig) && has(self.authzConfigRef))",message="authzConfig and authzConfigRef are mutually exclusive; use authzConfigRef to reference a shared MCPAuthzConfig"
+// +kubebuilder:validation:XValidation:rule="!has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader) || size(self.oidcConfigRef.tokenHeader) == 0",message="oidcConfigRef.tokenHeader is only supported on VirtualMCPServer"
 //
 //nolint:lll // CEL validation rules exceed line length limit
 type MCPRemoteProxySpec struct {
@@ -46,6 +49,18 @@ type MCPRemoteProxySpec struct {
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:Pattern=`^https?://`
 	RemoteURL string `json:"remoteUrl"`
+
+	// AllowPrivateEndpoint permits RemoteURL to point at a private or
+	// in-cluster endpoint: RFC 1918 and IPv6 unique-local addresses, and
+	// hostnames ending in "cluster.local". (Bare ".svc" hostnames are never
+	// blocked, since no DNS resolution is performed.) Enable this to reach a
+	// co-located in-cluster backend in-mesh so the backend's workload-identity
+	// authorization policy still applies. Loopback, link-local, cloud-metadata,
+	// and kubernetes.default endpoints remain blocked regardless of this
+	// setting.
+	// +kubebuilder:default=false
+	// +optional
+	AllowPrivateEndpoint bool `json:"allowPrivateEndpoint,omitempty"`
 
 	// ProxyPort is the port to expose the MCP proxy on
 	// +kubebuilder:validation:Minimum=1
@@ -71,8 +86,13 @@ type MCPRemoteProxySpec struct {
 	// +optional
 	OIDCConfigRef *MCPOIDCConfigReference `json:"oidcConfigRef,omitempty"`
 
-	// ExternalAuthConfigRef references a MCPExternalAuthConfig resource for token exchange.
-	// When specified, the proxy will exchange validated incoming tokens for remote service tokens.
+	// ExternalAuthConfigRef references an MCPExternalAuthConfig resource for external authentication.
+	// Supported types are tokenExchange, bearerToken, unauthenticated,
+	// embeddedAuthServer, awsSts, and obo.
+	// For new embedded authorization server configurations, prefer AuthServerRef.
+	// headerInjection, upstreamInject, and xaa are accepted but not applied by the
+	// MCPRemoteProxy: they take effect when a VirtualMCPServer discovers this
+	// proxy as a backend.
 	// The referenced MCPExternalAuthConfig must exist in the same namespace as this MCPRemoteProxy.
 	// +optional
 	ExternalAuthConfigRef *ExternalAuthConfigRef `json:"externalAuthConfigRef,omitempty"`
@@ -110,13 +130,28 @@ type MCPRemoteProxySpec struct {
 	// +optional
 	ToolConfigRef *ToolConfigRef `json:"toolConfigRef,omitempty"`
 
+	// Instructions sets the instructions clients receive in the result of a successful
+	// initialize or server/discover request: the proxy combines it with the
+	// instructions the remote MCP server returns, as mode says. Clients commonly add
+	// server instructions to the model's context, so this adds policy or usage
+	// guidance without changing the server.
+	// +optional
+	Instructions *instructions.Config `json:"instructions,omitempty"`
+
 	// TelemetryConfigRef references an MCPTelemetryConfig resource for shared telemetry configuration.
 	// The referenced MCPTelemetryConfig must exist in the same namespace as this MCPRemoteProxy.
 	// Cross-namespace references are not supported for security and isolation reasons.
 	// +optional
 	TelemetryConfigRef *MCPTelemetryConfigReference `json:"telemetryConfigRef,omitempty"`
 
-	// Resources defines the resource requirements for the proxy container
+	// Resources defines the resource requirements for the proxy container.
+	// Unset fields fall back to defaults: requests of 50m CPU and 64Mi memory,
+	// limits of 200m CPU and 256Mi memory. Resources set on the "toolhive"
+	// container through podTemplateSpec take precedence over this field.
+	// A limit set without a request, here or in podTemplateSpec, drops the
+	// default request so Kubernetes copies the limit into the request as usual.
+	// A request set without a limit raises the default limit to match if the
+	// request is above it. Requests and limits the user sets explicitly are used as given.
 	// +optional
 	Resources ResourceRequirements `json:"resources,omitempty"`
 
@@ -181,6 +216,7 @@ type MCPRemoteProxySpec struct {
 	// sessionAffinity: "None" so sessions resolve across replicas; otherwise a
 	// SessionStorageWarning condition is surfaced on the resource status.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
 
@@ -393,6 +429,10 @@ const (
 
 	// ConditionReasonMCPRemoteProxyAuthServerRefInvalidType indicates the referenced config is not an embeddedAuthServer
 	ConditionReasonMCPRemoteProxyAuthServerRefInvalidType = "AuthServerRefInvalidType"
+
+	// ConditionReasonMCPRemoteProxyAuthServerRefInvalidConfig indicates the
+	// referenced embedded auth server configuration is invalid.
+	ConditionReasonMCPRemoteProxyAuthServerRefInvalidConfig = "AuthServerRefInvalidConfig"
 
 	// ConditionReasonMCPRemoteProxyAuthServerRefMultiUpstream indicates multi-upstream is not supported
 	ConditionReasonMCPRemoteProxyAuthServerRefMultiUpstream = "MultiUpstreamNotSupported"

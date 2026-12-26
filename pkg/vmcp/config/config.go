@@ -10,12 +10,18 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/stacklok/toolhive/pkg/audit"
 	thvjson "github.com/stacklok/toolhive/pkg/json"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	ratelimittypes "github.com/stacklok/toolhive/pkg/ratelimit/types"
+	"github.com/stacklok/toolhive/pkg/redisconfig"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
@@ -26,6 +32,10 @@ import (
 // and passwordRef is set. The vMCP process reads this at startup to authenticate to Redis.
 // #nosec G101 -- This is an environment variable name, not a hardcoded credential
 const RedisPasswordEnvVar = "THV_SESSION_REDIS_PASSWORD"
+
+// DefaultSessionKeyPrefix is the Redis key prefix of vMCP session records
+// when SessionStorageConfig.KeyPrefix is empty.
+const DefaultSessionKeyPrefix = "thv:vmcp:session:"
 
 // Transport type constants for static backend configuration.
 // These define the allowed network transport protocols for vMCP backends in static mode.
@@ -45,6 +55,7 @@ var StaticModeAllowedTransports = []string{TransportSSE, TransportStreamableHTTP
 // +gendoc
 // +kubebuilder:validation:Type=string
 // +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 type Duration time.Duration
 
 // MarshalJSON implements json.Marshaler.
@@ -122,6 +133,7 @@ type Config struct {
 	// OutgoingAuth configures how the virtual MCP server authenticates to backends.
 	// When using the Kubernetes operator, this is populated by the converter from
 	// VirtualMCPServerSpec.OutgoingAuth and any values set here will be superseded.
+	// See VirtualMCPServerSpec.OutgoingAuth for supported MCPExternalAuthConfig types.
 	// +optional
 	OutgoingAuth *OutgoingAuthConfig `json:"outgoingAuth,omitempty" yaml:"outgoingAuth,omitempty"`
 
@@ -166,6 +178,10 @@ type Config struct {
 	// When enabled, vMCP exposes only find_tool and call_tool operations to clients
 	// instead of all backend tools directly. This reduces token usage by allowing
 	// LLMs to discover relevant tools on demand rather than receiving all tool definitions.
+	// Enabling the optimizer currently pins this instance to MCP 2025-11-25: the
+	// find_tool/call_tool meta-tools are session-scoped, so Modern-capable (2026-07-28)
+	// clients are negotiated down to the Legacy revision (see
+	// pkg/vmcp/server/modern_gate.go; Modern parity is tracked in stacklok/toolhive#6089).
 	// +optional
 	Optimizer *OptimizerConfig `json:"optimizer,omitempty" yaml:"optimizer,omitempty"`
 
@@ -190,13 +206,24 @@ type Config struct {
 	RateLimiting *ratelimittypes.RateLimitConfig `json:"rateLimiting,omitempty" yaml:"rateLimiting,omitempty"`
 
 	// PassthroughHeaders is an allowlist of incoming client request header names
-	// forwarded verbatim to all backends. Captured at the vMCP incoming edge by
-	// headerforward.CaptureMiddleware and consumed once at session creation
-	// when the per-session backend client's HeaderForwardConfig is built. Names
-	// must not be in the restricted set (Host, hop-by-hop, X-Forwarded-*, etc.).
+	// forwarded verbatim to all backends. Captured per request at the vMCP
+	// incoming edge by headerforward.CaptureMiddleware: tool calls, resource
+	// reads and prompt gets carry the values from the request that triggered
+	// them, and a header absent on that request is not forwarded. Session-scoped
+	// work (the session's backend connections, its advertised capability list,
+	// and background capability resyncs) uses the values from the request that
+	// created the session. Names must not be in the restricted set (Host,
+	// hop-by-hop, X-Forwarded-*, etc.).
 	// +optional
 	// +listType=atomic
 	PassthroughHeaders []string `json:"passthroughHeaders,omitempty" yaml:"passthroughHeaders,omitempty"`
+
+	// Instructions sets the instructions clients receive in the result of a
+	// successful initialize or server/discover request: vMCP combines it with
+	// any instructions it produces, as mode says. A VirtualMCPServer sets
+	// either spec.instructions or this field, not both.
+	// +optional
+	Instructions *instructions.Config `json:"instructions,omitempty" yaml:"instructions,omitempty"`
 }
 
 // IncomingAuthConfig configures client authentication to the virtual MCP server.
@@ -219,6 +246,51 @@ type IncomingAuthConfig struct {
 
 	// Authz contains authorization configuration (optional).
 	Authz *AuthzConfig `json:"authz,omitempty" yaml:"authz,omitempty"`
+
+	// ScopeAuthorization requires incoming OAuth scopes for selected advertised tools.
+	// Omitted leaves scope authorization disabled. Requires OIDC authentication.
+	// +optional
+	ScopeAuthorization *ScopeAuthorizationConfig `json:"scopeAuthorization,omitempty" yaml:"scopeAuthorization,omitempty"`
+}
+
+// ScopeAuthorizationConfig combines the incoming scope policy and refusal encoding.
+// +kubebuilder:object:generate=true
+// +gendoc
+type ScopeAuthorizationConfig struct {
+	vmcp.ScopeAuthorizationConfig `json:",omitempty" yaml:",inline"`
+
+	// ResponseMode is http (default HTTP 403), tool-result, or auto.
+	// Auto uses tool results only for exact configured client name/version pairs.
+	// +kubebuilder:validation:Enum=http;tool-result;auto
+	// +optional
+	ResponseMode string `json:"responseMode,omitempty" yaml:"responseMode,omitempty"`
+
+	// ToolResultClients lists client releases verified to support tool-result challenges.
+	// Unknown or missing client information falls back to HTTP 403 in auto mode.
+	// +kubebuilder:validation:MaxItems=64
+	// +listType=map
+	// +listMapKey=name
+	// +listMapKey=version
+	// +optional
+	ToolResultClients []ScopeClientProfile `json:"toolResultClients,omitempty" yaml:"toolResultClients,omitempty"`
+}
+
+// ScopeClientProfile selects refusal encoding only; it never grants authorization.
+// +kubebuilder:object:generate=true
+// +gendoc
+type ScopeClientProfile struct {
+	// Name is the exact clientInfo.name value of a verified client release.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`[^\s\x0b\x85\p{Z}]`
+	// +required
+	Name string `json:"name" yaml:"name"`
+	// Version is the exact clientInfo.version value of a verified client release.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`[^\s\x0b\x85\p{Z}]`
+	// +required
+	Version string `json:"version" yaml:"version"`
 }
 
 // OIDCConfig configures OpenID Connect authentication.
@@ -241,9 +313,21 @@ type OIDCConfig struct {
 	// Audience is the required token audience.
 	Audience string `json:"audience" yaml:"audience"`
 
+	// RequiredSubject, when set, requires the token's "sub" claim to equal this value exactly.
+	// Tokens with a missing or empty "sub" claim are rejected.
+	// If RequiredSubjectPrefix is also set, both checks must pass.
+	// +optional
+	RequiredSubject string `json:"requiredSubject,omitempty" yaml:"requiredSubject,omitempty"`
+
+	// RequiredSubjectPrefix, when set, requires the token's "sub" claim to start with this value.
+	// Tokens with a missing or empty "sub" claim are rejected.
+	// If RequiredSubject is also set, both checks must pass.
+	// +optional
+	RequiredSubjectPrefix string `json:"requiredSubjectPrefix,omitempty" yaml:"requiredSubjectPrefix,omitempty"`
+
 	// Resource is the OAuth 2.0 resource indicator (RFC 8707).
 	// Used in WWW-Authenticate header and OAuth discovery metadata (RFC 9728).
-	// If not specified, defaults to Audience.
+	// ScopeAuthorization requires an explicit canonical HTTP(S) gateway URL here.
 	Resource string `json:"resource,omitempty" yaml:"resource,omitempty"`
 
 	// JWKSURL is the explicit JWKS endpoint URL.
@@ -260,6 +344,12 @@ type OIDCConfig struct {
 	// Scopes are the required OAuth scopes.
 	Scopes []string `json:"scopes,omitempty" yaml:"scopes,omitempty"`
 
+	// TokenHeader is the request header to read the token from when behind an
+	// identity-aware proxy, e.g. "Cf-Access-Jwt-Assertion". If empty, defaults to
+	// "Authorization: Bearer". Requires audience.
+	// +optional
+	TokenHeader string `json:"tokenHeader,omitempty" yaml:"tokenHeader,omitempty"`
+
 	// ProtectedResourceAllowPrivateIP allows protected resource endpoint on private IP addresses
 	// Use with caution - only enable for trusted internal IDPs or testing
 	ProtectedResourceAllowPrivateIP bool `json:"protectedResourceAllowPrivateIp,omitempty" yaml:"protectedResourceAllowPrivateIp,omitempty"` //nolint:lll
@@ -273,6 +363,25 @@ type OIDCConfig struct {
 	// InsecureAllowHTTP allows HTTP (non-HTTPS) OIDC issuers for development/testing
 	// WARNING: This is insecure and should NEVER be used in production
 	InsecureAllowHTTP bool `json:"insecureAllowHttp,omitempty" yaml:"insecureAllowHttp,omitempty"`
+
+	// CABundlePath is the absolute file path to a PEM-encoded CA certificate bundle
+	// used when the OIDC middleware performs HTTPS requests to the issuer
+	// (OIDC discovery, JWKS fetch, token introspection). When set, the CA bundle
+	// at this path is added to the trust store used for verifying the issuer's
+	// TLS certificate. Typically populated by the Kubernetes operator from
+	// MCPOIDCConfig.spec.inline.caBundleRef (ConfigMap) or from the in-cluster
+	// service-account CA when using Kubernetes service-account auth.
+	// +optional
+	CABundlePath string `json:"caBundlePath,omitempty" yaml:"caBundlePath,omitempty"`
+
+	// JWKSAuthTokenPath is the absolute file path to a bearer token that the
+	// OIDC middleware sends with OIDC discovery and JWKS requests to the issuer.
+	// Needed when the issuer requires authentication for those endpoints, such
+	// as the Kubernetes API server. Typically populated by the Kubernetes
+	// operator from MCPOIDCConfig.spec.inline.jwksAuthTokenPath or with the
+	// pod's service-account token when using Kubernetes service-account auth.
+	// +optional
+	JWKSAuthTokenPath string `json:"jwksAuthTokenPath,omitempty" yaml:"jwksAuthTokenPath,omitempty"`
 }
 
 // AuthzConfig configures authorization.
@@ -322,6 +431,16 @@ type AuthzConfig struct {
 	// `in` checks to resolve. Namespaced names (`Foo::Bar`) are not yet supported.
 	// +optional
 	GroupEntityType string `json:"groupEntityType,omitempty" yaml:"groupEntityType,omitempty"`
+
+	// MultiValuedClaims lists JWT claim names (bare, e.g. "scp" or "scope")
+	// whose value is exposed to Cedar in two normalized forms: "claim_<name>"
+	// as a space-delimited string and "claimset_<name>" as a Cedar Set of the
+	// claim's elements. Only list claims whose elements never contain spaces,
+	// such as OAuth scopes; do not list group or role claims, because a string
+	// value is split on spaces. See cedar.ConfigOptions.MultiValuedClaims.
+	// +optional
+	// +listType=atomic
+	MultiValuedClaims []string `json:"multiValuedClaims,omitempty" yaml:"multiValuedClaims,omitempty"`
 }
 
 // StaticBackendConfig defines a pre-configured backend server for static mode.
@@ -381,26 +500,35 @@ type StaticBackendConfig struct {
 type OutgoingAuthConfig struct {
 	// Source defines how to discover backend auth: "inline", "discovered"
 	// - inline: Explicit configuration in OutgoingAuth
-	// - discovered: Auto-discover from backend MCPServer.externalAuthConfigRef (Kubernetes only)
+	// - discovered: Auto-discover from backend MCPServer, MCPRemoteProxy, and
+	//   MCPServerEntry externalAuthConfigRef fields (Kubernetes only)
 	Source string `json:"source" yaml:"source"`
 
 	// Default is the default auth strategy for backends without explicit config.
 	Default *authtypes.BackendAuthStrategy `json:"default,omitempty" yaml:"default,omitempty"`
 
-	// Backends contains per-backend auth configuration.
+	// Backends contains per-backend auth configuration. An entry overrides the
+	// auth a backend's workload references in every source mode. With source
+	// "discovered", an entry of type "discovered" instead keeps the workload's own
+	// auth, and the backend is unauthenticated when the workload references none.
 	Backends map[string]*authtypes.BackendAuthStrategy `json:"backends,omitempty" yaml:"backends,omitempty"`
 }
 
 // ResolveForBackend returns the auth strategy for a given backend ID.
 // It checks for backend-specific config first, then falls back to default.
 // Returns nil if no authentication is configured.
+//
+// A backend entry of type authtypes.StrategyTypeDiscovered is a marker, not a
+// strategy, so it is never returned: ApplyToBackend resolves it against the
+// backend's discovered auth instead.
 func (c *OutgoingAuthConfig) ResolveForBackend(backendID string) *authtypes.BackendAuthStrategy {
 	if c == nil {
 		return nil
 	}
 
 	// Check for backend-specific configuration
-	if strategy, exists := c.Backends[backendID]; exists && strategy != nil {
+	if strategy, exists := c.Backends[backendID]; exists && strategy != nil &&
+		strategy.Type != authtypes.StrategyTypeDiscovered {
 		return strategy
 	}
 
@@ -413,11 +541,86 @@ func (c *OutgoingAuthConfig) ResolveForBackend(backendID string) *authtypes.Back
 	return nil
 }
 
+// ApplyToBackend applies this outgoing auth configuration to a backend, choosing
+// between the backend's own discovered auth and config-based auth. It is the single
+// implementation shared by startup discovery (pkg/vmcp/aggregator) and the Kubernetes
+// backend watcher's reconciler (pkg/vmcp/k8s), so both paths resolve auth identically.
+//
+// Auth resolution logic:
+//   - "discovered" mode, in order:
+//     1. an explicit Backends[backendName] entry wins over any discovered auth, so
+//     an administrator can narrow or replace the credential a workload references;
+//     the discovered AuthConfigRef is cleared because it no longer describes the
+//     auth in use
+//     2. otherwise the backend keeps the auth discovered from its workload, if any;
+//     a Backends entry of type "discovered" asks for exactly this
+//     3. a "discovered" entry on a workload that references no auth leaves the
+//     backend unauthenticated rather than inheriting Default
+//     4. otherwise Default applies, then no auth
+//   - "inline" mode (or ""): always use config-based auth, ignore discovered auth
+//   - unknown mode: default to config-based auth for safety
+//
+// A nil receiver is a no-op: the backend keeps whatever auth it already carries.
+func (c *OutgoingAuthConfig) ApplyToBackend(backend *vmcp.Backend, backendName string) {
+	if c == nil {
+		return
+	}
+
+	switch c.Source {
+	case "discovered":
+		c.applyDiscoveredToBackend(backend, backendName)
+	case "inline", "":
+		// For inline mode or empty source, always use config-based auth
+		// Ignore any discovered auth from backends
+		c.applyConfiguredToBackend(backend, backendName)
+	default:
+		// Unknown source mode - default to config-based auth for safety
+		slog.Warn("unknown auth source mode, defaulting to config-based auth", "source", c.Source)
+		c.applyConfiguredToBackend(backend, backendName)
+	}
+}
+
+// applyDiscoveredToBackend implements the "discovered" branch of ApplyToBackend.
+func (c *OutgoingAuthConfig) applyDiscoveredToBackend(backend *vmcp.Backend, backendName string) {
+	entry, hasEntry := c.Backends[backendName]
+	hasEntry = hasEntry && entry != nil
+	defersToWorkload := hasEntry && entry.Type == authtypes.StrategyTypeDiscovered
+
+	switch {
+	case hasEntry && !defersToWorkload:
+		backend.AuthConfig = entry
+		backend.AuthConfigRef = ""
+		slog.Debug("backend using per-backend auth strategy from config",
+			"backend", backendName, "strategy", entry.Type)
+	case backend.AuthConfig != nil:
+		slog.Debug("backend using discovered auth strategy",
+			"backend", backendName, "strategy", backend.AuthConfig.Type)
+	case defersToWorkload:
+		backend.AuthConfig = &authtypes.BackendAuthStrategy{Type: authtypes.StrategyTypeUnauthenticated}
+		slog.Debug("backend defers to workload auth but its workload references none",
+			"backend", backendName)
+	default:
+		c.applyConfiguredToBackend(backend, backendName)
+	}
+}
+
+// applyConfiguredToBackend sets the backend's auth from config (the backend
+// entry, then Default). It leaves the backend untouched when neither is set.
+// Replacing the auth also clears AuthConfigRef, which names the workload's
+// MCPExternalAuthConfig and would otherwise misreport the auth in use.
+func (c *OutgoingAuthConfig) applyConfiguredToBackend(backend *vmcp.Backend, backendName string) {
+	if authConfig := c.ResolveForBackend(backendName); authConfig != nil {
+		backend.AuthConfig = authConfig
+		backend.AuthConfigRef = ""
+		slog.Debug("backend configured with auth strategy from config", "backend", backendName, "strategy", authConfig.Type)
+	}
+}
+
 // AggregationConfig defines tool aggregation, filtering, and conflict resolution strategies.
 //
 // Tool Visibility vs Routing:
-//   - ExcludeAllTools, per-workload ExcludeAll, and Filter control which tools are
-//     advertised to MCP clients (visible in tools/list responses).
+//   - ExcludeAllTools, DefaultToolVisibility, per-workload ExcludeAll, and Filter control
+//     which tools are advertised to MCP clients (visible in tools/list responses).
 //   - ALL backend tools remain available in the internal routing table, allowing
 //     composite tools to call hidden backend tools.
 //   - This enables curated experiences where raw backend tools are hidden from
@@ -428,7 +631,8 @@ func (c *OutgoingAuthConfig) ResolveForBackend(backendID string) *authtypes.Back
 type AggregationConfig struct {
 	// ConflictResolution defines the strategy for resolving tool name conflicts.
 	// - prefix: Automatically prefix tool names with workload identifier
-	// - priority: First workload in priority order wins
+	// - priority: Highest-priority workload wins only if all conflicting workloads
+	//   are listed; otherwise all candidates are dropped (see PriorityOrder)
 	// - manual: Explicitly define overrides for all conflicts
 	// +kubebuilder:validation:Enum=prefix;priority;manual
 	// +kubebuilder:default=prefix
@@ -450,19 +654,73 @@ type AggregationConfig struct {
 	// direct client access while exposing curated composite tool workflows.
 	// +optional
 	ExcludeAllTools bool `json:"excludeAllTools,omitempty" yaml:"excludeAllTools,omitempty"`
+
+	// NOTE (maintainers, not rendered into the CRD reference): there is
+	// deliberately no kubebuilder default on DefaultToolVisibility. "" already
+	// behaves as allow everywhere that reads this field, so defaulting would change
+	// only the serialized bytes — and apiextensions applies structural defaults on
+	// decode, so every existing VirtualMCPServer would come back with the field set,
+	// changing config.yaml, its ConfigMap checksum, and the pod template that stamps
+	// it. That restarts every vMCP deployment once for a no-op field.
+
+	// DefaultToolVisibility controls whether a backend with NO entry in Tools has its
+	// tools advertised to MCP clients.
+	//   - allow (default): every tool from an unlisted backend is advertised, so
+	//     adding a workload to the group exposes it without further configuration.
+	//   - deny: an unlisted backend contributes no tools, so only backends named in
+	//     Tools are advertised. Use this when the set of exposed tools must be
+	//     enumerated deliberately rather than inherited from group membership.
+	//
+	// A backend that DOES have a Tools entry is unaffected by this setting: the
+	// entry opts it in, and ExcludeAll/Filter on that entry decide the rest. Like
+	// every other visibility setting here, this controls advertising only — hidden
+	// tools remain in the routing table for composite tools (see the type doc).
+	//
+	// This gates TOOLS only. An unlisted backend's resources, resource templates,
+	// and prompts are still advertised under deny; mergeResources/mergePrompts have
+	// no equivalent check.
+	// +kubebuilder:validation:Enum=allow;deny
+	// +optional
+	DefaultToolVisibility DefaultToolVisibility `json:"defaultToolVisibility,omitempty" yaml:"defaultToolVisibility,omitempty"`
 }
+
+// DefaultToolVisibility names the advertising default applied to backends with no
+// per-workload Tools entry. The zero value is "" (unset), which behaves as
+// DefaultToolVisibilityAllow so existing configs keep today's behavior.
+// +gendoc
+type DefaultToolVisibility string
+
+const (
+	// DefaultToolVisibilityAllow advertises every tool from a backend with no Tools
+	// entry. This is the default and matches pre-DefaultToolVisibility behavior.
+	DefaultToolVisibilityAllow DefaultToolVisibility = "allow"
+
+	// DefaultToolVisibilityDeny advertises no tools from a backend with no Tools entry.
+	DefaultToolVisibilityDeny DefaultToolVisibility = "deny"
+)
 
 // ConflictResolutionConfig provides configuration for conflict resolution strategies.
 // +kubebuilder:object:generate=true
 // +gendoc
 type ConflictResolutionConfig struct {
-	// PrefixFormat defines the prefix format for the "prefix" strategy.
+	// PrefixFormat defines the prefix format for the "prefix" tool strategy
+	// and for backend-prefixed prompt names (the default for every prompt;
+	// under the "priority" strategy, backends listed in priorityOrder keep
+	// their own prompt names).
 	// Supports placeholders: {workload}, {workload}_, {workload}.
 	// +kubebuilder:default="{workload}_"
 	// +optional
 	PrefixFormat string `json:"prefixFormat,omitempty" yaml:"prefixFormat,omitempty"`
 
-	// PriorityOrder defines the workload priority order for the "priority" strategy.
+	// PriorityOrder defines the workload priority order for the "priority" strategy
+	// (first has highest priority). It is not an allowlist: unique tools remain
+	// unchanged, including those from unlisted workloads. If all workloads in a
+	// tool-name collision are listed, the highest-priority one wins and losers
+	// are dropped. If any conflicting workload is unlisted, all candidates in that
+	// collision are dropped from advertising and routing, with no prefix fallback,
+	// and the collision is logged at ERROR.
+	// Separately, listed workloads keep their own prompt names (unlisted workloads'
+	// prompts stay backend-prefixed).
 	// +optional
 	PriorityOrder []string `json:"priorityOrder,omitempty" yaml:"priorityOrder,omitempty"`
 }
@@ -476,7 +734,8 @@ type WorkloadToolConfig struct {
 	Workload string `json:"workload" yaml:"workload"`
 
 	// ToolConfigRef references an MCPToolConfig resource for tool filtering and renaming.
-	// If specified, Filter and Overrides are ignored.
+	// The referenced values fill the gaps: toolsFilter is used when Filter is empty,
+	// and toolsOverride applies only to tools without an inline override.
 	// Only used when running in Kubernetes with the operator.
 	// +optional
 	ToolConfigRef *ToolConfigRef `json:"toolConfigRef,omitempty" yaml:"toolConfigRef,omitempty"`
@@ -486,14 +745,15 @@ type WorkloadToolConfig struct {
 	// but remain available in the routing table for composite tools to use.
 	// This enables selective exposure of backend tools while allowing composite
 	// workflows to orchestrate all backend capabilities.
-	// Only used if ToolConfigRef is not specified.
+	// When ToolConfigRef is set and Filter is empty, the referenced toolsFilter is used.
 	// +optional
 	Filter []string `json:"filter,omitempty" yaml:"filter,omitempty"`
 
 	// Overrides is an inline map of tool overrides for renaming and description changes.
 	// Overrides are applied to tools before conflict resolution and affect both
 	// advertising and routing (the overridden name is used everywhere).
-	// Only used if ToolConfigRef is not specified.
+	// When ToolConfigRef is set, the referenced toolsOverride fills tools
+	// without an inline override.
 	// +optional
 	Overrides map[string]*ToolOverride `json:"overrides,omitempty" yaml:"overrides,omitempty"`
 
@@ -522,23 +782,33 @@ type ToolConfigRef struct {
 // +kubebuilder:object:generate=true
 // +gendoc
 type ToolAnnotationsOverride struct {
-	// Title overrides the human-readable title annotation.
+	// Title sets the human-readable title annotation.
+	// For tool overrides this replaces the backend value; for composite tools
+	// it is an explicit declaration merged over the derived safety floor.
 	// +optional
 	Title *string `json:"title,omitempty" yaml:"title,omitempty"`
 
-	// ReadOnlyHint overrides the read-only hint annotation.
+	// ReadOnlyHint sets the read-only hint annotation.
+	// For tool overrides this replaces the backend value; for composite tools
+	// it is an explicit declaration merged over the derived safety floor.
 	// +optional
 	ReadOnlyHint *bool `json:"readOnlyHint,omitempty" yaml:"readOnlyHint,omitempty"`
 
-	// DestructiveHint overrides the destructive hint annotation.
+	// DestructiveHint sets the destructive hint annotation.
+	// For tool overrides this replaces the backend value; for composite tools
+	// it is an explicit declaration merged over the derived safety floor.
 	// +optional
 	DestructiveHint *bool `json:"destructiveHint,omitempty" yaml:"destructiveHint,omitempty"`
 
-	// IdempotentHint overrides the idempotent hint annotation.
+	// IdempotentHint sets the idempotent hint annotation.
+	// For tool overrides this replaces the backend value; for composite tools
+	// it is an explicit declaration merged over the derived safety floor.
 	// +optional
 	IdempotentHint *bool `json:"idempotentHint,omitempty" yaml:"idempotentHint,omitempty"`
 
-	// OpenWorldHint overrides the open-world hint annotation.
+	// OpenWorldHint sets the open-world hint annotation.
+	// For tool overrides this replaces the backend value; for composite tools
+	// it is an explicit declaration merged over the derived safety floor.
 	// +optional
 	OpenWorldHint *bool `json:"openWorldHint,omitempty" yaml:"openWorldHint,omitempty"`
 }
@@ -580,11 +850,41 @@ type OperationalConfig struct {
 	// FailureHandling configures failure handling behavior.
 	// +optional
 	FailureHandling *FailureHandlingConfig `json:"failureHandling,omitempty" yaml:"failureHandling,omitempty"`
+
+	// ListChanged configures live list_changed propagation from backends.
+	// +optional
+	ListChanged *ListChangedConfig `json:"listChanged,omitempty" yaml:"listChanged,omitempty"`
+}
+
+// ListChangedConfig configures which backends vMCP subscribes to for
+// list_changed notifications.
+//
+// Subscribing opens a standalone notification stream to the backend during
+// session initialization. A backend that accepts that subscribe and then never
+// services it stalls the handshake until the init deadline, and clients with
+// their own connect timeout give up first. Excluding such a backend costs it
+// live propagation only: its tools are still aggregated and callable, and they
+// refresh on the next session.
+// +kubebuilder:object:generate=true
+// +gendoc
+type ListChangedConfig struct {
+	// Enabled turns propagation on or off for every backend. Defaults to true.
+	// +optional
+	Enabled *bool `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+
+	// DisabledWorkloads names backends to exclude while leaving the rest
+	// subscribed. Prefer this over Enabled when a single backend misbehaves.
+	// +optional
+	// +listType=set
+	DisabledWorkloads []string `json:"disabledWorkloads,omitempty" yaml:"disabledWorkloads,omitempty"`
 }
 
 // TimeoutConfig configures timeout settings.
 // +kubebuilder:object:generate=true
+// +kubebuilder:validation:XValidation:rule="!has(self.backendInit) || !has(self.sessionInit) || duration(self.sessionInit) == duration('0s') || duration(self.backendInit) <= duration(self.sessionInit)",message="sessionInit must not be shorter than backendInit"
 // +gendoc
+//
+//nolint:lll // CEL validation rules exceed line length limit
 type TimeoutConfig struct {
 	// Default is the default timeout for backend requests.
 	// +kubebuilder:default="30s"
@@ -594,6 +894,41 @@ type TimeoutConfig struct {
 	// PerWorkload defines per-workload timeout overrides.
 	// +optional
 	PerWorkload map[string]Duration `json:"perWorkload,omitempty" yaml:"perWorkload,omitempty"`
+
+	// BackendInit caps how long session initialization waits for a single
+	// backend to connect and hand back its capabilities. Unlike Default, which
+	// only ever extends that deadline, an explicit BackendInit is authoritative:
+	// it bounds session init even when a workload's request timeout is longer.
+	//
+	// Leave it unset unless a backend can stall the handshake. It exists for
+	// backends that neither answer nor fail promptly: a stateless MCP server
+	// that requires per-user auth cannot be classified by the unauthenticated
+	// health probe, so vMCP opens the persistent connection its Modern skip
+	// path would otherwise avoid, and that connection can hang until the
+	// deadline. Clients with their own connect timeout give up first, and
+	// because they never complete a call, the revision cache never warms and
+	// the next session repeats it. A few seconds here lets session init fail
+	// fast, which partialFailureMode: best_effort turns into a usable session.
+	// +optional
+	BackendInit Duration `json:"backendInit,omitempty" yaml:"backendInit,omitempty"`
+
+	// SessionInit caps the whole backend fan-out when a session is created or
+	// restored. BackendInit bounds each backend on its own, but backends are
+	// initialised a limited number at a time, so with many stalling backends
+	// they queue and the total exceeds BackendInit. Unset or zero means no
+	// overall cap, the default.
+	//
+	// It is best-effort: backends that have not finished when it expires are
+	// omitted from that session. On restore, an omitted backend is dropped from
+	// the stored session's backend list and is not reconnected for that session.
+	// It bounds only backend connection and initialization, not the capability
+	// aggregation that runs afterwards during session registration, and it is a
+	// soft bound that relies on backend connectors honouring context
+	// cancellation. Restore already has its own fixed cap (15s), so a longer
+	// value has no effect there. When both are set, it must not be shorter
+	// than BackendInit.
+	// +optional
+	SessionInit Duration `json:"sessionInit,omitempty" yaml:"sessionInit,omitempty"`
 }
 
 // FailureHandlingConfig configures failure handling behavior.
@@ -701,6 +1036,26 @@ type CompositeToolConfig struct {
 	// If not specified, the workflow returns the last step's output (backward compatible).
 	// +optional
 	Output *OutputConfig `json:"output,omitempty" yaml:"output,omitempty"`
+
+	// Annotations declares MCP tool annotations for the composite tool.
+	//
+	// Annotation derivation runs at ADVERTISE TIME (when tools/list is served
+	// and the backend tools are aggregated), not at CRD admission — thv vmcp
+	// validate does NOT check annotation contradictions. The derived floor is
+	// fail-closed: when the workflow has one or more tool steps the floor is
+	// always non-nil, and any step whose annotations are nil/unknown taints the
+	// floor conservatively (readOnly=false, destructive=true, openWorld=true).
+	// A workflow with no tool steps (e.g. only elicitation) has no floor.
+	//
+	// When nil, annotations are derived from the annotations of the backend tools
+	// referenced by the workflow's steps (e.g. readOnlyHint is true only when every
+	// step tool is read-only). When set, the values are an explicit author
+	// declaration merged over the derived floor — subject to a safety-floor
+	// guardrail that drops the composite tool (with a warning naming the offending
+	// step tools) if an explicit hint would make the tool look safer than its
+	// steps allow.
+	// +optional
+	Annotations *ToolAnnotationsOverride `json:"annotations,omitempty" yaml:"annotations,omitempty"`
 }
 
 // CompositeToolRef defines a reference to a VirtualMCPCompositeToolDefinition resource.
@@ -785,7 +1140,7 @@ type WorkflowStepConfig struct {
 	// Required if the step may be skipped AND downstream steps reference this step's output.
 	// +optional
 	// +kubebuilder:pruning:PreserveUnknownFields
-	// +kubebuilder:validation:Schemaless
+	// +kubebuilder:validation:Type=object
 	DefaultResults thvjson.Map `json:"defaultResults,omitempty" yaml:"defaultResults,omitempty"`
 
 	// Collection is a Go template expression that resolves to a JSON array or a slice.
@@ -811,12 +1166,123 @@ type WorkflowStepConfig struct {
 	// +optional
 	MaxIterations int `json:"maxIterations,omitempty" yaml:"maxIterations,omitempty"`
 
-	// InnerStep defines the step to execute for each item in the collection.
-	// Only used when Type is "forEach". Only tool-type inner steps are supported.
+	// InnerStep defines the tool step to execute for each item in the collection.
+	// Only used when Type is "forEach".
 	// +optional
-	// +kubebuilder:validation:Type=object
+	InnerStep *ForEachInnerStepConfig `json:"step,omitempty" yaml:"step,omitempty"`
+}
+
+// ForEachInnerStepConfig defines the step a forEach step runs for each item.
+// It has every WorkflowStepConfig field except the nested step, with the same
+// names, types and schema, so an inner step written as a WorkflowStepConfig
+// still decodes. It is a separate type because the CRD schema cannot describe
+// a recursive type, and an inner step left without a schema is stored
+// unvalidated. Only tool inner steps are supported, and only ID, Type, Tool,
+// Arguments and OnError take effect; the other fields are accepted and ignored.
+// +kubebuilder:object:generate=true
+// +gendoc
+type ForEachInnerStepConfig struct {
+	// ID identifies the inner step in logs and errors.
+	// +optional
+	ID string `json:"id" yaml:"id"`
+
+	// Type is the step type. Only "tool" is supported.
+	// +kubebuilder:validation:Enum=tool;elicitation;forEach
+	// +kubebuilder:default=tool
+	// +optional
+	Type string `json:"type,omitempty" yaml:"type,omitempty"`
+
+	// Tool is the tool to call (format: "workload.tool_name")
+	// +optional
+	Tool string `json:"tool,omitempty" yaml:"tool,omitempty"`
+
+	// Arguments is a map of argument values with template expansion support.
+	// String values may also use .forEach.<itemVar> and .forEach.index.
+	// +optional
 	// +kubebuilder:pruning:PreserveUnknownFields
-	InnerStep *WorkflowStepConfig `json:"step,omitempty" yaml:"step,omitempty"`
+	// +kubebuilder:validation:Type=object
+	Arguments thvjson.Map `json:"arguments,omitempty" yaml:"arguments,omitempty"`
+
+	// Condition is ignored for an inner step.
+	// +optional
+	Condition string `json:"condition,omitempty" yaml:"condition,omitempty"`
+
+	// DependsOn is ignored for an inner step.
+	// +optional
+	DependsOn []string `json:"dependsOn,omitempty" yaml:"dependsOn,omitempty"`
+
+	// OnError defines retry behavior for each item's tool call
+	// +optional
+	OnError *StepErrorHandling `json:"onError,omitempty" yaml:"onError,omitempty"`
+
+	// Message is ignored for an inner step.
+	// +optional
+	Message string `json:"message,omitempty" yaml:"message,omitempty"`
+
+	// Schema is ignored for an inner step.
+	// +optional
+	// +kubebuilder:pruning:PreserveUnknownFields
+	// +kubebuilder:validation:Type=object
+	Schema thvjson.Map `json:"schema,omitempty" yaml:"schema,omitempty"`
+
+	// Timeout is ignored for an inner step; the forEach step's own timeout
+	// bounds all iterations.
+	// +optional
+	Timeout Duration `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+
+	// OnDecline is ignored for an inner step.
+	// +optional
+	OnDecline *ElicitationResponseConfig `json:"onDecline,omitempty" yaml:"onDecline,omitempty"`
+
+	// OnCancel is ignored for an inner step.
+	// +optional
+	OnCancel *ElicitationResponseConfig `json:"onCancel,omitempty" yaml:"onCancel,omitempty"`
+
+	// DefaultResults is ignored for an inner step.
+	// +optional
+	// +kubebuilder:pruning:PreserveUnknownFields
+	// +kubebuilder:validation:Type=object
+	DefaultResults thvjson.Map `json:"defaultResults,omitempty" yaml:"defaultResults,omitempty"`
+
+	// Collection is ignored for an inner step.
+	// +optional
+	Collection string `json:"collection,omitempty" yaml:"collection,omitempty"`
+
+	// ItemVar is ignored for an inner step.
+	// +optional
+	ItemVar string `json:"itemVar,omitempty" yaml:"itemVar,omitempty"`
+
+	// MaxParallel is ignored for an inner step.
+	// +optional
+	MaxParallel int `json:"maxParallel,omitempty" yaml:"maxParallel,omitempty"`
+
+	// MaxIterations is ignored for an inner step.
+	// +optional
+	MaxIterations int `json:"maxIterations,omitempty" yaml:"maxIterations,omitempty"`
+}
+
+// WorkflowStep returns the inner step as a WorkflowStepConfig, for code that
+// handles every kind of step.
+func (s *ForEachInnerStepConfig) WorkflowStep() *WorkflowStepConfig {
+	return &WorkflowStepConfig{
+		ID:             s.ID,
+		Type:           s.Type,
+		Tool:           s.Tool,
+		Arguments:      s.Arguments,
+		Condition:      s.Condition,
+		DependsOn:      s.DependsOn,
+		OnError:        s.OnError,
+		Message:        s.Message,
+		Schema:         s.Schema,
+		Timeout:        s.Timeout,
+		OnDecline:      s.OnDecline,
+		OnCancel:       s.OnCancel,
+		DefaultResults: s.DefaultResults,
+		Collection:     s.Collection,
+		ItemVar:        s.ItemVar,
+		MaxParallel:    s.MaxParallel,
+		MaxIterations:  s.MaxIterations,
+	}
 }
 
 // StepErrorHandling defines error handling behavior for workflow steps.
@@ -904,6 +1370,82 @@ type OutputProperty struct {
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Schemaless
 	Default thvjson.Any `json:"default,omitempty" yaml:"default,omitempty"`
+
+	// propertiesErr records why Properties did not decode; see UnmarshalJSON.
+	propertiesErr string `json:"-"` //nolint:revive // controller-gen requires a json tag on every field
+}
+
+// MaxOutputPropertyDepth is the deepest nesting level an output property may
+// have, counting a top-level property as level 0. The composer rejects deeper
+// properties, and OutputProperty.UnmarshalJSON stops decoding below it.
+const MaxOutputPropertyDepth = 10
+
+// UnmarshalJSON decodes an OutputProperty without failing on its nested
+// properties. The CRD schema cannot describe Properties, because the type is
+// recursive, so the apiserver stores any JSON there. A value that failed to
+// decode would fail the operator's typed list of the whole kind and stall
+// reconciliation of every object of that kind. Instead Properties is left
+// empty and ValidateOutputDecoded reports the error. Decoding stops at
+// MaxOutputPropertyDepth, so deep nesting costs at most that many passes over
+// the data rather than one per level.
+func (p *OutputProperty) UnmarshalJSON(data []byte) error {
+	return p.decode(data, 0)
+}
+
+// decode decodes a property that sits depth levels below a top-level one.
+func (p *OutputProperty) decode(data []byte, depth int) error {
+	type plain OutputProperty
+	var v struct {
+		plain
+		Properties json.RawMessage `json:"properties,omitempty"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*p = OutputProperty(v.plain)
+	if len(v.Properties) == 0 {
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(v.Properties, &raw); err != nil {
+		p.propertiesErr = describeDecodeError(err)
+		return nil
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	if depth >= MaxOutputPropertyDepth {
+		p.propertiesErr = fmt.Sprintf("properties are nested more than %d levels deep", MaxOutputPropertyDepth)
+		return nil
+	}
+	props := make(map[string]OutputProperty, len(raw))
+	for _, name := range slices.Sorted(maps.Keys(raw)) {
+		var prop OutputProperty
+		if err := prop.decode(raw[name], depth+1); err != nil {
+			p.propertiesErr = fmt.Sprintf("property %q %s", name, describeDecodeError(err))
+			return nil
+		}
+		props[name] = prop
+	}
+	p.Properties = props
+	return nil
+}
+
+// describeDecodeError says what was wrong with a value that did not decode,
+// without the Go types that encoding/json names.
+func describeDecodeError(err error) string {
+	var typeErr *json.UnmarshalTypeError
+	if !errors.As(err, &typeErr) {
+		return "is not valid JSON"
+	}
+	got := "a " + typeErr.Value
+	if typeErr.Value == "array" || typeErr.Value == "object" {
+		got = "an " + typeErr.Value
+	}
+	if typeErr.Field == "" {
+		return "must be a JSON object, not " + got
+	}
+	return fmt.Sprintf("field %q must be a %s, not %s", typeErr.Field, typeErr.Type, got)
 }
 
 // OptimizerConfig configures the MCP optimizer.
@@ -1038,6 +1580,27 @@ type CodeModeConfig struct {
 	// +kubebuilder:default="30s"
 	// +optional
 	ToolCallTimeout Duration `json:"toolCallTimeout,omitempty" yaml:"toolCallTimeout,omitempty"`
+
+	// Sandbox runs every script in a separate process with a 128 MiB memory limit
+	// (enforced on Linux), so a script cannot exhaust vMCP's memory. Defaults to true.
+	// Setting it to false runs scripts inside the vMCP process with no memory bound:
+	// one script can then allocate until the pod is OOM-killed, failing every request
+	// it serves. Disable it only when every client that can call execute_tool_script is
+	// fully trusted.
+	// +kubebuilder:default=true
+	// +optional
+	Sandbox *bool `json:"sandbox,omitempty" yaml:"sandbox,omitempty"`
+
+	// MaxConcurrentScripts caps how many sandboxed scripts run at once on this vMCP
+	// server; another script waits for a free slot until its deadline. A script holds
+	// its slot until it ends, including while it waits on backends. Defaults to 2 if
+	// unset. Zero removes the cap: scripts then use up to 128 MiB each with no bound
+	// on the total, so size the pod's memory limit for the expected number of
+	// concurrent scripts. Applies only when sandbox is enabled.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:default=2
+	// +optional
+	MaxConcurrentScripts *int `json:"maxConcurrentScripts,omitempty" yaml:"maxConcurrentScripts,omitempty"`
 }
 
 // SessionStorageConfig configures session storage for stateful horizontal scaling.
@@ -1058,12 +1621,20 @@ type SessionStorageConfig struct {
 	// DB is the Redis database number.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:default=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	DB int32 `json:"db,omitempty" yaml:"db,omitempty"`
 
 	// KeyPrefix is an optional prefix for all Redis keys used by ToolHive.
 	// +optional
 	KeyPrefix string `json:"keyPrefix,omitempty" yaml:"keyPrefix,omitempty"`
+
+	// TLS enables TLS for session storage and rate limiting. An empty
+	// configuration verifies the Redis server using system roots.
+	// On Kubernetes, set spec.sessionStorage.tls instead: the operator derives this
+	// field from it and rejects a value set under spec.config.sessionStorage.
+	// +optional
+	TLS *redisconfig.TLSConfig `json:"tls,omitempty" yaml:"tls,omitempty"`
 }
 
 // Validator validates configuration.

@@ -37,8 +37,9 @@ func newPlatformClient(socketPath string) (*http.Client, []mobyclient.Opt) {
 	// default in the new client, so it no longer needs to be requested
 	// explicitly.
 	opts := []mobyclient.Opt{
-		mobyclient.WithHTTPClient(httpClient),
+		// Configure the host before installing a potentially wrapped Podman transport.
 		mobyclient.WithHost("unix://" + socketPath),
+		mobyclient.WithHTTPClient(httpClient),
 	}
 
 	return httpClient, opts
@@ -49,34 +50,41 @@ func newPlatformClient(socketPath string) (*http.Client, []mobyclient.Opt) {
 // caller can fall back to the next candidate when an earlier one is found but
 // cannot be connected to (e.g. /var/run/docker.sock present but EACCES, while
 // Docker Desktop's per-user socket would have worked).
-func findPlatformContainerSocket(rt runtime.Type) ([]string, runtime.Type, error) {
+func findPlatformContainerSocket(rt runtime.Type, overrides runtime.SocketConfig) ([]string, runtime.Type, error) {
 	// First check for custom socket paths via environment variables. The
 	// override is explicit, so we don't add other fallbacks alongside it.
-	if customSocketPath := os.Getenv(PodmanSocketEnv); customSocketPath != "" {
-		//nolint:gosec // G706: socket path from trusted environment variable
-		slog.Debug("using Podman socket from env", "path", customSocketPath)
-		if _, err := os.Stat(customSocketPath); err != nil { //nolint:gosec // G703: socket path from trusted environment variable
-			return nil, runtime.TypePodman, fmt.Errorf("invalid Podman socket path: %w", err)
+	envOverrides := []struct {
+		envVar string
+		rt     runtime.Type
+		label  string
+	}{
+		{PodmanSocketEnv, runtime.TypePodman, "Podman"},
+		{DockerSocketEnv, runtime.TypeDocker, "Docker"},
+		{ColimaSocketEnv, runtime.TypeColima, "Colima"},
+		{KiriSocketEnv, runtime.TypeKiri, "Kiri"},
+	}
+	for _, o := range envOverrides {
+		if customSocketPath := os.Getenv(o.envVar); customSocketPath != "" {
+			//nolint:gosec // G706: socket path from trusted environment variable
+			slog.Debug("using "+o.label+" socket from env", "path", customSocketPath)
+			if _, err := os.Stat(customSocketPath); err != nil { //nolint:gosec // G703: socket path from trusted environment variable
+				return nil, o.rt, fmt.Errorf("invalid %s socket path: %w", o.label, err)
+			}
+			return []string{customSocketPath}, o.rt, nil
 		}
-		return []string{customSocketPath}, runtime.TypePodman, nil
 	}
 
-	if customSocketPath := os.Getenv(DockerSocketEnv); customSocketPath != "" {
-		//nolint:gosec // G706: socket path from trusted environment variable
-		slog.Debug("using Docker socket from env", "path", customSocketPath)
-		if _, err := os.Stat(customSocketPath); err != nil { //nolint:gosec // G703: socket path from trusted environment variable
-			return nil, runtime.TypeDocker, fmt.Errorf("invalid Docker socket path: %w", err)
+	// Next, the config file override for this runtime. Like the env vars it is
+	// explicit, so it replaces auto-detection for this runtime rather than
+	// joining the candidate list. Unlike the env vars it only applies to its
+	// own runtime, so a stale podman_socket does not stop Docker discovery.
+	if configSocketPath := overrides.SocketFor(rt); configSocketPath != "" {
+		//nolint:gosec // G706: socket path from the user's own config file
+		slog.Debug("using socket from config", "runtime", rt, "path", configSocketPath)
+		if _, err := os.Stat(configSocketPath); err != nil {
+			return nil, rt, fmt.Errorf("invalid %s socket path from config: %w", rt, err)
 		}
-		return []string{customSocketPath}, runtime.TypeDocker, nil
-	}
-
-	if customSocketPath := os.Getenv(ColimaSocketEnv); customSocketPath != "" {
-		//nolint:gosec // G706: socket path from trusted environment variable
-		slog.Debug("using Colima socket from env", "path", customSocketPath)
-		if _, err := os.Stat(customSocketPath); err != nil { //nolint:gosec // G703: socket path from trusted environment variable
-			return nil, runtime.TypeDocker, fmt.Errorf("invalid Colima socket path: %w", err)
-		}
-		return []string{customSocketPath}, runtime.TypeDocker, nil
+		return []string{configSocketPath}, rt, nil
 	}
 
 	if rt == runtime.TypePodman {
@@ -94,6 +102,12 @@ func findPlatformContainerSocket(rt runtime.Type) ([]string, runtime.Type, error
 	if rt == runtime.TypeColima {
 		if paths := findColimaSocket(); len(paths) > 0 {
 			return paths, runtime.TypeColima, nil
+		}
+	}
+
+	if rt == runtime.TypeKiri {
+		if paths := findKiriSocket(); len(paths) > 0 {
+			return paths, runtime.TypeKiri, nil
 		}
 	}
 
@@ -236,6 +250,27 @@ func findColimaSocket() []string {
 		} else {
 			//nolint:gosec // G706: socket path derived from HOME env var
 			slog.Debug("failed to check Colima socket", "path", userSocketPath, "error", err)
+		}
+	}
+
+	return paths
+}
+
+// findKiriSocket attempts to locate Kiri sockets. Returns every candidate path
+// that exists on disk in priority order; an empty slice means no Kiri socket
+// was found. Kiri serves the Docker Engine API on ~/.kiri/run/docker.sock.
+func findKiriSocket() []string {
+	var paths []string
+
+	if home := os.Getenv("HOME"); home != "" {
+		userSocketPath := filepath.Join(home, KiriMacSocketPath)
+		if _, err := os.Stat(userSocketPath); err == nil { // #nosec G703 -- path is built from HOME + constant socket path
+			//nolint:gosec // G706: socket path derived from HOME env var
+			slog.Debug("found Kiri socket", "path", userSocketPath)
+			paths = append(paths, userSocketPath)
+		} else {
+			//nolint:gosec // G706: socket path derived from HOME env var
+			slog.Debug("failed to check Kiri socket", "path", userSocketPath, "error", err)
 		}
 	}
 

@@ -6,14 +6,17 @@ package telemetry
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -23,6 +26,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/stacklok/toolhive-core/mcpcompat/mcp"
+	"github.com/stacklok/toolhive-core/telemetry/metrics"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 )
@@ -36,12 +40,34 @@ const (
 	networkTransportTCP = "tcp"
 	// networkProtocolHTTP is the OTEL value for HTTP protocol
 	networkProtocolHTTP = "http"
+	// maxLabelValueBytes bounds the length of client-controlled metric label
+	// values. Cumulative metric readers (Prometheus, OTLP PeriodicReader) keep
+	// every distinct attribute set resident for the process lifetime, so an
+	// unbounded label value (e.g. an 8 MB MCP method name) stays in memory
+	// permanently and can exhaust the pod. This caps the byte length; the OTEL
+	// SDK's 2000-series limit caps the count. Spans are left untruncated on
+	// purpose — they are sampled and ephemeral, and the OTEL MCP semconv wants
+	// the real value.
+	maxLabelValueBytes = 128
+	// labelTruncationMarker is appended to truncated label values so consumers
+	// can tell a value was clamped.
+	labelTruncationMarker = "..."
 )
+
+// longLivedStreamMethods are the MCP methods whose request is a push stream
+// that stays open until the client closes it. They are left out of the
+// request-duration histograms. The exclusion is by method, so an answer that
+// is not a stream (a denial, a JSON-RPC error) is left out too, which keeps
+// the histograms free of these methods altogether.
+var longLivedStreamMethods = map[string]bool{
+	"events/stream":        true,
+	"subscriptions/listen": true,
+}
 
 // MCPHistogramBuckets are the bucket boundaries defined by the MCP OTEL semantic conventions
 // for MCP server histograms (e.g. mcp.server.operation.duration).
 // See https://github.com/open-telemetry/semantic-conventions/blob/main/docs/gen-ai/mcp.md
-var MCPHistogramBuckets = []float64{0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60, 120, 300}
+var MCPHistogramBuckets = metrics.BucketsMCPSemconv()
 
 // HTTPMiddleware provides OpenTelemetry instrumentation for HTTP requests.
 type HTTPMiddleware struct {
@@ -138,7 +164,9 @@ func NewHTTPMiddleware(
 // Handler implements the middleware function that wraps HTTP handlers.
 // This middleware should be placed after the MCP parsing middleware in the chain
 // to leverage the parsed MCP data.
-// Note: Panic recovery is handled by the dedicated recovery middleware.
+// Note: Panic recovery is handled by the dedicated recovery middleware. This
+// middleware recovers a panic only to finalize the span and metrics, then
+// re-raises it.
 func (m *HTTPMiddleware) Handler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -164,6 +192,19 @@ func (m *HTTPMiddleware) Handler(next http.Handler) http.Handler {
 		}
 
 		// Normal HTTP request handling
+		// Reuse an outer holder (for example, audit's) so webhook mutations are
+		// visible to every wrapper. When there is no outer holder, install one for
+		// telemetry itself and seed it with the parse published by the parser.
+		parsedHolder, ok := mcpparser.ParsedRequestHolderFromContext(ctx)
+		if !ok {
+			parsedHolder = &mcpparser.ParsedRequestHolder{
+				Parsed: mcpparser.GetParsedMCPRequest(ctx),
+			}
+			ctx = mcpparser.WithParsedRequestHolder(ctx, parsedHolder)
+		} else if parsedHolder.Parsed == nil {
+			parsedHolder.Parsed = mcpparser.GetParsedMCPRequest(ctx)
+		}
+
 		// Extract trace context from incoming request headers
 		ctx = otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(r.Header))
 
@@ -186,26 +227,25 @@ func (m *HTTPMiddleware) Handler(next http.Handler) http.Handler {
 			attribute.String("transport", m.transport),
 		))
 
-		// Create span name based on MCP method if available, otherwise use HTTP method + path
-		spanName := m.createSpanName(ctx)
-		if spanName == "" {
-			spanName = fmt.Sprintf("%s %s", r.Method, r.URL.Path)
-		}
-		ctx, span := m.tracer.Start(ctx, spanName, trace.WithSpanKind(trace.SpanKindServer))
-		defer span.End()
+		// Start the request span before rate limiting. MCP identity is populated
+		// after the inner chain returns because a mutating webhook may republish a
+		// different method, resource, or argument set while the request is in flight.
+		ctx, span := m.tracer.Start(
+			ctx,
+			fmt.Sprintf("%s %s", r.Method, r.URL.Path),
+			trace.WithSpanKind(trace.SpanKindServer),
+		)
 
 		// Create a response writer wrapper to capture response details
 		rw := &responseWriter{
 			ResponseWriter: w,
 			statusCode:     http.StatusOK,
 			bytesWritten:   0,
+			requestCtx:     r.Context(),
 		}
 
 		// Add HTTP attributes
 		m.addHTTPAttributes(span, r)
-
-		// Add MCP attributes if parsed data is available
-		m.addMCPAttributes(ctx, span, r)
 
 		// Add environment variables as attributes
 		m.addEnvironmentAttributes(span)
@@ -213,14 +253,102 @@ func (m *HTTPMiddleware) Handler(next http.Handler) http.Handler {
 		// Record request start time
 		startTime := time.Now()
 
+		// Finalize in a defer so a request that ends in a panic is still named,
+		// attributed, and counted. httputil.ReverseProxy panics with
+		// http.ErrAbortHandler when the client goes away, which is how every
+		// HTTP push stream ends; any other panic is re-raised as well, so the
+		// HTTP server still sees it. A deferred span.End records the panic that
+		// unwinds through it as an exception event: the span of a client abort
+		// is ended before the panic is re-raised, so it gets none.
+		defer func() {
+			rec := recover()
+			if m.finishRequest(ctx, span, r, rw, parsedHolder, time.Since(startTime), rec) {
+				span.End()
+			} else {
+				defer span.End()
+			}
+			if rec != nil {
+				panic(rec)
+			}
+		}()
+
 		// Call the next handler with the instrumented context
 		next.ServeHTTP(rw, r.WithContext(ctx))
-
-		// Record completion metrics and finalize span
-		duration := time.Since(startTime)
-		m.finalizeSpan(span, rw, duration)
-		m.recordMetrics(ctx, r, rw, duration)
 	})
+}
+
+// finishRequest names the span, adds the MCP attributes, finalizes the span,
+// and records the request metrics once the inner chain has returned or
+// panicked with rec. It reports whether the client aborted the request.
+func (m *HTTPMiddleware) finishRequest(
+	ctx context.Context,
+	span trace.Span,
+	r *http.Request,
+	rw *responseWriter,
+	parsedHolder *mcpparser.ParsedRequestHolder,
+	duration time.Duration,
+	rec any,
+) bool {
+	// A mutating webhook publishes its replacement parse through the shared
+	// holder. Use that final parse for all MCP identity exported by telemetry.
+	finalCtx := contextWithFinalParsedMCPRequest(ctx, parsedHolder)
+	if spanName := m.createSpanName(finalCtx); spanName != "" {
+		span.SetName(spanName)
+	}
+	m.addMCPAttributes(finalCtx, span, r)
+
+	// net/http cancels the request context when the client goes away, and on
+	// HTTP/1 in the very Write to the connection that fails. A write error with
+	// the context live came from a wrapping writer, such as a middleware that
+	// withholds the response: a server-side failure, not a client abort.
+	clientAborted := false
+	clientGone := isCanceled(r.Context())
+	switch {
+	case rec != nil && (!isAbortPanic(rec) || !clientGone):
+		// Any other panic is a server fault, whatever status was written
+		// before it: record it as the 500 the recovery middleware would have
+		// answered, not as the default 200. So is http.ErrAbortHandler with the
+		// client still there: httputil.ReverseProxy also raises it when the
+		// upstream body fails mid-copy.
+		rw.statusCode = http.StatusInternalServerError
+	case rec != nil:
+		clientAborted = true
+	default:
+		// The client left before the response started: nothing was written,
+		// or only what the handler wrote once it saw the client gone, such as
+		// the transparent proxy's 502. A context canceled after the response
+		// started, for example once an SSE answer is complete, is not an abort.
+		clientAborted = isCanceled(r.Context()) && (!rw.headerWritten || rw.startedAfterCancel)
+	}
+	if clientAborted {
+		span.SetAttributes(attribute.Bool("mcp.request.client_aborted", true))
+	}
+	m.finalizeSpan(span, rw, duration, clientAborted)
+	m.recordMetrics(finalCtx, r, rw, duration)
+	return clientAborted
+}
+
+// isCanceled reports whether ctx was canceled, which net/http does when the
+// client goes away.
+func isCanceled(ctx context.Context) bool {
+	return ctx != nil && errors.Is(ctx.Err(), context.Canceled)
+}
+
+// isAbortPanic reports whether rec is the http.ErrAbortHandler panic that
+// httputil.ReverseProxy raises when the client disconnects.
+func isAbortPanic(rec any) bool {
+	err, ok := rec.(error)
+	return ok && errors.Is(err, http.ErrAbortHandler)
+}
+
+func contextWithFinalParsedMCPRequest(
+	ctx context.Context,
+	holder *mcpparser.ParsedRequestHolder,
+) context.Context {
+	if holder == nil || holder.Parsed == nil || holder.Parsed == mcpparser.GetParsedMCPRequest(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, mcpparser.MCPRequestContextKey, holder.Parsed)
 }
 
 func (*HTTPMiddleware) createSpanName(ctx context.Context) string {
@@ -281,8 +409,9 @@ func (m *HTTPMiddleware) addEnvironmentAttributes(span trace.Span) {
 	// Include environment variables from host machine as configured
 	// Only environment variables specified in the config will be read and included
 	for _, envVar := range m.config.EnvironmentVariables {
-		if envVar == "" {
-			continue // Skip empty environment variable names
+		// A "NAME=value" assignment must not become part of the span attribute key.
+		if envVar == "" || strings.Contains(envVar, "=") {
+			continue // Skip empty or assignment-style environment variable names
 		}
 
 		value := os.Getenv(envVar)
@@ -529,30 +658,49 @@ func (m *HTTPMiddleware) sanitizeArguments(arguments map[string]interface{}) str
 		return ""
 	}
 
+	// redactValue returns a map for a map input, so the assertion always holds.
+	redacted, _ := m.redactValue(arguments).(map[string]interface{})
+
 	// Create a sanitized representation
 	var parts []string
-	for key, value := range arguments {
-		// Check for sensitive keys
-		if m.isSensitiveKey(key) {
-			parts = append(parts, fmt.Sprintf("%s=[REDACTED]", key))
-			continue
-		}
-
+	for key, value := range redacted {
 		// Limit value length and convert to string
 		valueStr := fmt.Sprintf("%v", value)
-		if len(valueStr) > 100 {
-			valueStr = valueStr[:100] + "..."
-		}
+		valueStr = truncateUTF8(valueStr, 100)
 
 		parts = append(parts, fmt.Sprintf("%s=%s", key, valueStr))
 	}
 
 	result := strings.Join(parts, ", ")
-	if len(result) > 200 {
-		result = result[:200] + "..."
-	}
+	result = truncateUTF8(result, 200)
 
 	return result
+}
+
+// redactValue returns a copy of value in which every map entry under a
+// sensitive key, at any depth, is replaced with "[REDACTED]". Maps and slices
+// are copied at each level, so the caller's arguments are never modified.
+func (m *HTTPMiddleware) redactValue(value interface{}) interface{} {
+	switch v := value.(type) {
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(v))
+		for key, inner := range v {
+			if m.isSensitiveKey(key) {
+				out[key] = "[REDACTED]"
+				continue
+			}
+			out[key] = m.redactValue(inner)
+		}
+		return out
+	case []interface{}:
+		out := make([]interface{}, len(v))
+		for i, inner := range v {
+			out[i] = m.redactValue(inner)
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 // isSensitiveKey checks if a key might contain sensitive information.
@@ -587,8 +735,11 @@ func formatRequestID(id interface{}) string {
 	}
 }
 
-// finalizeSpan adds response attributes and sets the span status.
-func (m *HTTPMiddleware) finalizeSpan(span trace.Span, rw *responseWriter, duration time.Duration) {
+// finalizeSpan adds response attributes and sets the span status. The status
+// follows the HTTP status, except that a 5xx answer to a client that went away
+// (clientAborted) leaves it Unset: the transparent proxy answers 502 when the
+// client leaves before the upstream does, which is not a server fault.
+func (m *HTTPMiddleware) finalizeSpan(span trace.Span, rw *responseWriter, duration time.Duration, clientAborted bool) {
 	// New OTEL HTTP semantic convention response attributes (always emitted)
 	span.SetAttributes(
 		attribute.Int("http.response.status_code", rw.statusCode),
@@ -605,13 +756,19 @@ func (m *HTTPMiddleware) finalizeSpan(span trace.Span, rw *responseWriter, durat
 	}
 
 	// Set span status based on HTTP status code per OTEL semconv
-	if rw.statusCode >= 500 {
+	switch {
+	case rw.statusCode >= 500 && clientAborted:
+		// Abandoned by the client: leave the status Unset, with no error.type.
+	case rw.statusCode >= 500:
 		// 5xx: Server errors set span status to Error with error.type
 		span.SetStatus(codes.Error, fmt.Sprintf("HTTP %d", rw.statusCode))
 		span.SetAttributes(attribute.String("error.type", strconv.Itoa(rw.statusCode)))
-	} else if rw.statusCode >= 400 {
+	case rw.statusCode >= 400:
 		// 4xx: Client errors leave span status Unset (not server errors per OTEL semconv)
-	} else {
+	case clientAborted && (!rw.headerWritten || rw.startedAfterCancel):
+		// The client left before any response, or the response started after
+		// it left: nobody got the 200, so the span does not claim a success.
+	default:
 		// 2xx/3xx: Success
 		span.SetStatus(codes.Ok, "")
 	}
@@ -623,6 +780,19 @@ type responseWriter struct {
 	statusCode    int
 	bytesWritten  int64
 	headerWritten bool // Guard against double WriteHeader calls
+
+	// requestCtx is the incoming request's context, and startedAfterCancel
+	// records whether it was already canceled when the response started, so
+	// a response written after the client left is told apart from one the
+	// client received in full.
+	requestCtx         context.Context
+	startedAfterCancel bool
+}
+
+// startResponse marks the response as started.
+func (rw *responseWriter) startResponse() {
+	rw.headerWritten = true
+	rw.startedAfterCancel = isCanceled(rw.requestCtx)
 }
 
 // WriteHeader captures the status code. Guards against duplicate calls which
@@ -631,7 +801,7 @@ func (rw *responseWriter) WriteHeader(statusCode int) {
 	if rw.headerWritten {
 		return // Silently ignore duplicate WriteHeader calls
 	}
-	rw.headerWritten = true
+	rw.startResponse()
 	rw.statusCode = statusCode
 	rw.ResponseWriter.WriteHeader(statusCode)
 }
@@ -650,7 +820,7 @@ func (rw *responseWriter) Write(data []byte) (int, error) {
 	// not forcing a status code. Mark headers as written to prevent subsequent WriteHeader()
 	// calls from panicking.
 	if !rw.headerWritten {
-		rw.headerWritten = true
+		rw.startResponse()
 		rw.statusCode = http.StatusOK // Write() implicitly uses 200 - this is what actually happened
 	}
 
@@ -662,8 +832,50 @@ func (rw *responseWriter) Write(data []byte) (int, error) {
 // Flush implements http.Flusher if the underlying ResponseWriter supports it.
 func (rw *responseWriter) Flush() {
 	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
+		if !rw.headerWritten { // net/http commits a 200 on a flush before any header
+			rw.startResponse()
+		}
 		flusher.Flush()
 	}
+}
+
+// truncateUTF8 shortens s to at most maxBytes bytes, backing up to a UTF-8 rune
+// boundary so a multi-byte character is never split, and appends "..." when
+// the value was truncated.
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	limit := maxBytes
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit] + "..."
+}
+
+// truncateLabelValue bounds a client-controlled metric label value to
+// maxLabelValueBytes, clamping on a UTF-8 rune boundary so the result is never
+// invalid UTF-8, and appending labelTruncationMarker to signal truncation.
+// Values within the cap are returned unchanged. Use this only for metric
+// labels; span attributes keep the full value.
+func truncateLabelValue(s string) string {
+	if len(s) <= maxLabelValueBytes {
+		return s
+	}
+	// Reserve room for the marker so the returned value stays within the cap.
+	limit := maxLabelValueBytes - len(labelTruncationMarker)
+	// Back up to a rune boundary so we never split a multi-byte character.
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit] + labelTruncationMarker
+}
+
+// isGETEventStream reports whether the request is a standalone SSE stream (a GET
+// with no MCP request), as long-lived as a push stream.
+func isGETEventStream(r *http.Request, rw *responseWriter) bool {
+	mediaType, _, _ := mime.ParseMediaType(rw.Header().Get("Content-Type"))
+	return r.Method == http.MethodGet && mediaType == "text/event-stream"
 }
 
 // recordMetrics records request metrics.
@@ -693,8 +905,8 @@ func (m *HTTPMiddleware) recordMetrics(ctx context.Context, r *http.Request, rw 
 		attribute.String("method", r.Method),
 		attribute.String("status_code", strconv.Itoa(rw.statusCode)),
 		attribute.String("status", status),
-		attribute.String("mcp_method", mcpMethod),
-		attribute.String("mcp_resource_id", mcpResourceID),
+		attribute.String("mcp_method", truncateLabelValue(mcpMethod)),
+		attribute.String("mcp_resource_id", truncateLabelValue(mcpResourceID)),
 		attribute.String("server", m.serverName),
 		attribute.String("transport", m.transport),
 	)
@@ -702,8 +914,15 @@ func (m *HTTPMiddleware) recordMetrics(ctx context.Context, r *http.Request, rw 
 	// Record request count
 	m.requestCounter.Add(ctx, 1, attrs)
 
+	// A push stream lasts as long as the client keeps it open, minutes to
+	// days, so its duration would skew the percentiles of every other method.
+	// It is counted above and tracked by the active-connections gauge instead.
+	recordDuration := !longLivedStreamMethods[mcpMethod] && !isGETEventStream(r, rw)
+
 	// Record request duration
-	m.requestDuration.Record(ctx, duration.Seconds(), attrs)
+	if recordDuration {
+		m.requestDuration.Record(ctx, duration.Seconds(), attrs)
+	}
 
 	// Record OTEL MCP spec mcp.server.operation.duration for actual MCP requests.
 	// Only POST requests carry a JSON-RPC body; GET (SSE stream open) and DELETE
@@ -711,7 +930,9 @@ func (m *HTTPMiddleware) recordMetrics(ctx context.Context, r *http.Request, rw 
 	// MCP method to record. An unknown method on a POST indicates either a
 	// misconfigured middleware chain (see #3687) or a parse failure.
 	if mcpMethod != "unknown" {
-		m.recordOperationDuration(ctx, r, mcpMethod, mcpResourceID, rw.statusCode, duration)
+		if recordDuration {
+			m.recordOperationDuration(ctx, r, mcpMethod, mcpResourceID, rw.statusCode, duration)
+		}
 	} else if r.Method == http.MethodPost {
 		//nolint:gosec // G706: HTTP method and URL path from request
 		slog.Warn("mcp method could not be determined, middleware may be misconfigured",
@@ -723,7 +944,7 @@ func (m *HTTPMiddleware) recordMetrics(ctx context.Context, r *http.Request, rw 
 		if parsedMCP := mcpparser.GetParsedMCPRequest(ctx); parsedMCP != nil && parsedMCP.ResourceID != "" {
 			toolAttrs := metric.WithAttributes(
 				attribute.String("server", m.serverName),
-				attribute.String("tool", parsedMCP.ResourceID),
+				attribute.String("tool", truncateLabelValue(parsedMCP.ResourceID)),
 				attribute.String("status", status),
 			)
 			m.toolCallCounter.Add(ctx, 1, toolAttrs)
@@ -739,7 +960,7 @@ func (m *HTTPMiddleware) recordOperationDuration(
 	networkTransport, protocolName, _ := mapTransport(m.transport)
 
 	specAttrs := []attribute.KeyValue{
-		attribute.String("mcp.method.name", mcpMethod),
+		attribute.String("mcp.method.name", truncateLabelValue(mcpMethod)),
 		attribute.String("jsonrpc.protocol.version", "2.0"),
 		attribute.String("network.transport", networkTransport),
 	}
@@ -764,11 +985,11 @@ func (m *HTTPMiddleware) recordOperationDuration(
 	case string(mcp.MethodToolsCall):
 		specAttrs = append(specAttrs, attribute.String("gen_ai.operation.name", "execute_tool"))
 		if resourceID != "" {
-			specAttrs = append(specAttrs, attribute.String("gen_ai.tool.name", resourceID))
+			specAttrs = append(specAttrs, attribute.String("gen_ai.tool.name", truncateLabelValue(resourceID)))
 		}
 	case methodPromptsGet:
 		if resourceID != "" {
-			specAttrs = append(specAttrs, attribute.String("gen_ai.prompt.name", resourceID))
+			specAttrs = append(specAttrs, attribute.String("gen_ai.prompt.name", truncateLabelValue(resourceID)))
 		}
 	}
 
@@ -893,12 +1114,11 @@ func CreateMiddleware(config *types.MiddlewareConfig, runner types.MiddlewareRun
 	// Add middleware to runner
 	runner.AddMiddleware(config.Type, telemetryMw)
 
-	// Set Prometheus handler if enabled
+	// Set Prometheus handler if enabled. The runner serves it on a dedicated
+	// diagnostics listener and logs the resolved address there, so no port is
+	// logged here — it is not the application port.
 	if prometheusHandler != nil {
 		runner.SetPrometheusHandler(prometheusHandler)
-		//nolint:gosec // G706: port number from config
-		slog.Info("prometheus metrics will be exposed at /metrics",
-			"port", runner.GetConfig().GetPort())
 	}
 
 	return nil

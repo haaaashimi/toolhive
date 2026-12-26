@@ -3,42 +3,13 @@
 
 package ratelimit
 
-import (
-	"math"
-	"time"
+import "github.com/stacklok/toolhive/pkg/ratelimit/contract"
 
-	thvmcp "github.com/stacklok/toolhive/pkg/mcp"
-)
-
+// Rate-limited JSON-RPC error code and message, aliased from contract.
 const (
-	// CodeRateLimited is the JSON-RPC error code for rate-limited requests.
-	// Per RFC THV-0057: implementation-defined code in the -32000 to -32099 range.
-	CodeRateLimited int64 = -32029
-
-	// MessageRateLimited is the error message for rate-limited requests.
-	MessageRateLimited = "Rate limit exceeded"
+	CodeRateLimited    = contract.CodeRateLimited
+	MessageRateLimited = contract.MessageRateLimited
 )
 
-// RateLimitedError reports that a request exceeded its configured rate limit.
-type RateLimitedError struct {
-	RetryAfter time.Duration
-}
-
-var _ thvmcp.CodedError = (*RateLimitedError)(nil)
-
-func (*RateLimitedError) Error() string {
-	return MessageRateLimited
-}
-
-// Code returns the ToolHive JSON-RPC-compatible code for rate-limited requests.
-func (*RateLimitedError) Code() int64 {
-	return CodeRateLimited
-}
-
-// Data returns structured retry metadata for transport adapters that cannot
-// emit a custom JSON-RPC error object from the tool-handler seam.
-func (e *RateLimitedError) Data() map[string]any {
-	return map[string]any{
-		"retryAfterSeconds": int(math.Ceil(e.RetryAfter.Seconds())),
-	}
-}
+// RateLimitedError is an alias of contract.RateLimitedError.
+type RateLimitedError = contract.RateLimitedError

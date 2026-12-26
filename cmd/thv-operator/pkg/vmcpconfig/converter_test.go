@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -27,9 +28,53 @@ import (
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/oidc"
 	oidcmocks "github.com/stacklok/toolhive/cmd/thv-operator/pkg/oidc/mocks"
 	thvjson "github.com/stacklok/toolhive/pkg/json"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
+	"github.com/stacklok/toolhive/pkg/redisconfig"
 	"github.com/stacklok/toolhive/pkg/telemetry"
+	vmcptypes "github.com/stacklok/toolhive/pkg/vmcp"
 	vmcpconfig "github.com/stacklok/toolhive/pkg/vmcp/config"
 )
+
+func TestConverter_ScopeAuthorization(t *testing.T) {
+	t.Parallel()
+
+	for _, configured := range []bool{false, true} {
+		t.Run(fmt.Sprint(configured), func(t *testing.T) {
+			t.Parallel()
+			server := newTestVMCPServer(nil)
+			if configured {
+				server.Spec.IncomingAuth.ScopeAuthorization = &vmcpconfig.ScopeAuthorizationConfig{
+					ScopeAuthorizationConfig: vmcptypes.ScopeAuthorizationConfig{
+						ClaimName:         "scp",
+						Tools:             map[string]vmcptypes.OAuthScopeSet{"backend_write": {"write"}},
+						ScopeImplications: map[string]vmcptypes.OAuthScopeSet{"admin": {"write"}},
+					},
+					ResponseMode:      "auto",
+					ToolResultClients: []vmcpconfig.ScopeClientProfile{{Name: "verified-client", Version: "1.0"}},
+				}
+			}
+			original := server.Spec.IncomingAuth.ScopeAuthorization.DeepCopy()
+			converted, _, err := newTestConverter(t, newNoOpMockResolver(t)).Convert(context.Background(), server, nil)
+			require.NoError(t, err)
+			assert.Equal(t, original, converted.IncomingAuth.ScopeAuthorization)
+
+			// Exercise the serialized ConfigMap shape, including the flattened core policy.
+			encoded, err := json.Marshal(converted.IncomingAuth)
+			require.NoError(t, err)
+			var decoded vmcpconfig.IncomingAuthConfig
+			require.NoError(t, json.Unmarshal(encoded, &decoded))
+			assert.Equal(t, original, decoded.ScopeAuthorization)
+			if !configured {
+				assert.NotContains(t, string(encoded), "scopeAuthorization")
+				return
+			}
+			converted.IncomingAuth.ScopeAuthorization.Tools["backend_write"][0] = "changed"
+			converted.IncomingAuth.ScopeAuthorization.ScopeImplications["admin"][0] = "changed"
+			converted.IncomingAuth.ScopeAuthorization.ToolResultClients[0].Version = "changed"
+			assert.Equal(t, original, server.Spec.IncomingAuth.ScopeAuthorization)
+		})
+	}
+}
 
 // newNoOpMockResolver creates a mock resolver that returns (nil, nil) for all calls.
 // Use this in tests that don't care about OIDC configuration.
@@ -115,12 +160,16 @@ func TestConverter_OIDCResolution(t *testing.T) {
 				ResourceURL:        "https://resource.example.com",
 				JWKSAllowPrivateIP: true, ProtectedResourceAllowPrivateIP: true,
 				JWKSURL: "https://issuer.example.com/jwks", IntrospectionURL: "https://issuer.example.com/introspect",
+				RequiredSubject:       "system:serviceaccount:clients:agent",
+				RequiredSubjectPrefix: "system:serviceaccount:clients:",
 			},
 			validate: func(t *testing.T, config *vmcpconfig.Config, err error) {
 				t.Helper()
 				require.NoError(t, err)
 				require.NotNil(t, config.IncomingAuth.OIDC)
 				assert.Equal(t, "https://issuer.example.com", config.IncomingAuth.OIDC.Issuer)
+				assert.Equal(t, "system:serviceaccount:clients:agent", config.IncomingAuth.OIDC.RequiredSubject)
+				assert.Equal(t, "system:serviceaccount:clients:", config.IncomingAuth.OIDC.RequiredSubjectPrefix)
 				assert.Equal(t, "my-audience", config.IncomingAuth.OIDC.Audience)
 				assert.Equal(t, "https://resource.example.com", config.IncomingAuth.OIDC.Resource)
 				assert.Equal(t, "https://issuer.example.com/jwks", config.IncomingAuth.OIDC.JWKSURL)
@@ -182,6 +231,98 @@ func TestConverter_OIDCResolution(t *testing.T) {
 				t.Helper()
 				require.NoError(t, err)
 				assert.Equal(t, "VMCP_OIDC_CLIENT_SECRET", config.IncomingAuth.OIDC.ClientSecretEnv)
+			},
+		},
+		{
+			name:          "inline resolved ThvCABundlePath maps to CABundlePath",
+			oidcConfigRef: &mcpv1beta1.MCPOIDCConfigReference{Name: oidcConfigName, Audience: "test-audience"},
+			oidcConfig:    newTestMCPOIDCConfig(mcpv1beta1.MCPOIDCConfigTypeInline),
+			mockReturn: &oidc.OIDCConfig{
+				Issuer:          "https://issuer.example.com",
+				ThvCABundlePath: "/config/certs/example-ca/ca.crt",
+			},
+			validate: func(t *testing.T, config *vmcpconfig.Config, err error) {
+				t.Helper()
+				require.NoError(t, err)
+				require.NotNil(t, config.IncomingAuth.OIDC)
+				assert.Equal(t, "/config/certs/example-ca/ca.crt", config.IncomingAuth.OIDC.CABundlePath)
+			},
+		},
+		{
+			name:          "k8s service account ThvCABundlePath maps to CABundlePath",
+			oidcConfigRef: &mcpv1beta1.MCPOIDCConfigReference{Name: oidcConfigName, Audience: "test-audience"},
+			oidcConfig:    newTestMCPOIDCConfig(mcpv1beta1.MCPOIDCConfigTypeKubernetesServiceAccount),
+			mockReturn: &oidc.OIDCConfig{
+				Issuer:          "https://kubernetes.default.svc",
+				ThvCABundlePath: "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+			},
+			validate: func(t *testing.T, config *vmcpconfig.Config, err error) {
+				t.Helper()
+				require.NoError(t, err)
+				require.NotNil(t, config.IncomingAuth.OIDC)
+				assert.Equal(t,
+					"/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+					config.IncomingAuth.OIDC.CABundlePath)
+			},
+		},
+		{
+			name: "resolved TokenHeader maps to TokenHeader",
+			oidcConfigRef: &mcpv1beta1.MCPOIDCConfigReference{
+				Name: oidcConfigName, Audience: "test-audience", TokenHeader: "Cf-Access-Jwt-Assertion",
+			},
+			oidcConfig: newTestMCPOIDCConfig(mcpv1beta1.MCPOIDCConfigTypeInline),
+			mockReturn: &oidc.OIDCConfig{
+				Issuer:      "https://issuer.example.com",
+				TokenHeader: "Cf-Access-Jwt-Assertion",
+			},
+			validate: func(t *testing.T, config *vmcpconfig.Config, err error) {
+				t.Helper()
+				require.NoError(t, err)
+				require.NotNil(t, config.IncomingAuth.OIDC)
+				assert.Equal(t, "Cf-Access-Jwt-Assertion", config.IncomingAuth.OIDC.TokenHeader)
+			},
+		},
+		{
+			name:          "empty ThvCABundlePath results in empty CABundlePath",
+			oidcConfigRef: &mcpv1beta1.MCPOIDCConfigReference{Name: oidcConfigName, Audience: "test-audience"},
+			oidcConfig:    newTestMCPOIDCConfig(mcpv1beta1.MCPOIDCConfigTypeInline),
+			mockReturn: &oidc.OIDCConfig{
+				Issuer: "https://issuer.example.com",
+			},
+			validate: func(t *testing.T, config *vmcpconfig.Config, err error) {
+				t.Helper()
+				require.NoError(t, err)
+				require.NotNil(t, config.IncomingAuth.OIDC)
+				assert.Empty(t, config.IncomingAuth.OIDC.CABundlePath)
+			},
+		},
+		{
+			name:          "k8s service account JWKSAuthTokenPath maps to JWKSAuthTokenPath",
+			oidcConfigRef: &mcpv1beta1.MCPOIDCConfigReference{Name: oidcConfigName, Audience: "test-audience"},
+			oidcConfig:    newTestMCPOIDCConfig(mcpv1beta1.MCPOIDCConfigTypeKubernetesServiceAccount),
+			mockReturn: &oidc.OIDCConfig{
+				Issuer:            "https://kubernetes.default.svc",
+				JWKSAuthTokenPath: "/var/run/secrets/kubernetes.io/serviceaccount/token",
+			},
+			validate: func(t *testing.T, config *vmcpconfig.Config, err error) {
+				t.Helper()
+				require.NoError(t, err)
+				require.NotNil(t, config.IncomingAuth.OIDC)
+				assert.Equal(t,
+					"/var/run/secrets/kubernetes.io/serviceaccount/token",
+					config.IncomingAuth.OIDC.JWKSAuthTokenPath)
+			},
+		},
+		{
+			name:          "empty JWKSAuthTokenPath results in empty JWKSAuthTokenPath",
+			oidcConfigRef: &mcpv1beta1.MCPOIDCConfigReference{Name: oidcConfigName, Audience: "test-audience"},
+			oidcConfig:    newTestMCPOIDCConfig(mcpv1beta1.MCPOIDCConfigTypeInline),
+			mockReturn:    &oidc.OIDCConfig{Issuer: "https://issuer.example.com"},
+			validate: func(t *testing.T, config *vmcpconfig.Config, err error) {
+				t.Helper()
+				require.NoError(t, err)
+				require.NotNil(t, config.IncomingAuth.OIDC)
+				assert.Empty(t, config.IncomingAuth.OIDC.JWKSAuthTokenPath)
 			},
 		},
 		{
@@ -1378,6 +1519,56 @@ func TestConvert_MCPToolConfigFailClosed(t *testing.T) {
 	}
 }
 
+// TestConvert_DefaultToolVisibilityPreserved guards against silently dropping the
+// aggregation visibility setting. convertAggregation hand-copies fields rather
+// than deep-copying, so omitting DefaultToolVisibility there would let the CRD accept
+// `defaultToolVisibility: deny` while the rendered vMCP config falls back to
+// advertise-everything — a security-relevant setting that looks applied and is
+// not. An empty value must survive as empty (the aggregator treats it as allow),
+// so pre-existing CRs keep today's behavior.
+func TestConvert_DefaultToolVisibilityPreserved(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		set  vmcpconfig.DefaultToolVisibility
+		want vmcpconfig.DefaultToolVisibility
+	}{
+		{name: "deny is carried through to the rendered config", set: vmcpconfig.DefaultToolVisibilityDeny, want: vmcpconfig.DefaultToolVisibilityDeny},
+		{name: "allow is carried through to the rendered config", set: vmcpconfig.DefaultToolVisibilityAllow, want: vmcpconfig.DefaultToolVisibilityAllow},
+		{name: "unset stays unset (treated as allow downstream)", set: "", want: ""},
+	}
+
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			vmcpServer := v1beta1test.NewVirtualMCPServer("test-vmcp", "default",
+				v1beta1test.WithVMCPGroupRef("test-group"),
+				v1beta1test.WithVMCPIncomingAuth(&mcpv1beta1.IncomingAuthConfig{Type: "anonymous"}),
+				v1beta1test.WithVMCPConfig(vmcpconfig.Config{
+					Aggregation: &vmcpconfig.AggregationConfig{
+						DefaultToolVisibility: tt.set,
+						Tools:                 []*vmcpconfig.WorkloadToolConfig{{Workload: "backend1"}},
+					},
+				}),
+			)
+
+			ctx := log.IntoContext(context.Background(), logr.Discard())
+			converter := newTestConverter(t, newNoOpMockResolver(t))
+			converter.k8sClient = newTestK8sClient(t)
+
+			got, _, err := converter.Convert(ctx, vmcpServer, nil)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			require.NotNil(t, got.Aggregation)
+			assert.Equal(t, tt.want, got.Aggregation.DefaultToolVisibility,
+				"defaultToolVisibility must survive CRD-to-config conversion")
+		})
+	}
+}
+
 // TestConverter_InlineTelemetryIgnored verifies that the operator-side converter
 // ignores Config.Telemetry (the standalone CLI field) and only uses TelemetryConfigRef.
 func TestConverter_InlineTelemetryIgnored(t *testing.T) {
@@ -1449,7 +1640,44 @@ func TestConverter_SessionStorage(t *testing.T) {
 				Provider:  "redis",
 				Address:   "redis:6379",
 				DB:        2,
-				KeyPrefix: "thv:",
+				KeyPrefix: "thv:{virtualmcpserver:default:test-vmcp}:",
+			},
+		},
+		{
+			name: "redis provider with TLS CA secret points at the mounted CA file",
+			sessionStorage: &mcpv1beta1.SessionStorageConfig{
+				Provider: mcpv1beta1.SessionStorageProviderRedis,
+				Address:  "redis:6380",
+				TLS: &mcpv1beta1.RedisTLSConfig{
+					CACertSecretRef: &mcpv1beta1.SecretKeyRef{Name: "redis-ca", Key: "ca.crt"},
+				},
+			},
+			expectedStorage: &vmcpconfig.SessionStorageConfig{
+				Provider:  "redis",
+				Address:   "redis:6380",
+				KeyPrefix: "thv:vmcp:session:{virtualmcpserver:default:test-vmcp}:",
+				TLS: &redisconfig.TLSConfig{
+					CACertFile: "/etc/toolhive/session-redis-tls/ca.crt",
+				},
+			},
+		},
+		{
+			name: "spec.config.sessionStorage.tls never reaches the vMCP config",
+			sessionStorage: &mcpv1beta1.SessionStorageConfig{
+				Provider: mcpv1beta1.SessionStorageProviderRedis,
+				Address:  "redis:6380",
+				TLS:      &mcpv1beta1.RedisTLSConfig{},
+			},
+			inlineConfig: &vmcpconfig.SessionStorageConfig{
+				Provider: "redis",
+				Address:  "redis:6380",
+				TLS:      &redisconfig.TLSConfig{CACertFile: "/user/supplied/ca.crt", InsecureSkipVerify: true},
+			},
+			expectedStorage: &vmcpconfig.SessionStorageConfig{
+				Provider:  "redis",
+				Address:   "redis:6380",
+				KeyPrefix: "thv:vmcp:session:{virtualmcpserver:default:test-vmcp}:",
+				TLS:       &redisconfig.TLSConfig{},
 			},
 		},
 		{
@@ -1725,6 +1953,7 @@ func TestConvert_AuthServerConfigIntegration(t *testing.T) {
 	converter, err := NewConverter(mockResolver, k8sClient)
 	require.NoError(t, err)
 
+	maxDCRClients := int32(500)
 	vmcp := v1beta1test.NewVirtualMCPServer("test-vmcp", "default",
 		v1beta1test.WithVMCPGroupRef("test-group"),
 		v1beta1test.WithVMCPIncomingAuth(&mcpv1beta1.IncomingAuthConfig{
@@ -1736,6 +1965,20 @@ func TestConvert_AuthServerConfigIntegration(t *testing.T) {
 			SigningKeySecretRefs: []mcpv1beta1.SecretKeyRef{
 				{Name: "signing-key", Key: "private.pem"},
 			},
+			Storage: &mcpv1beta1.AuthServerStorageConfig{
+				Type:          mcpv1beta1.AuthServerStorageTypeMemory,
+				MaxDCRClients: &maxDCRClients,
+			},
+			RegistrationRateLimit: &mcpv1beta1.RateLimitBucket{
+				MaxTokens:    3,
+				RefillPeriod: metav1.Duration{Duration: 18 * time.Second},
+			},
+			DelegateClients: []mcpv1beta1.DelegateClientConfig{{
+				ClientID:        "delegate client / does not affect env name",
+				ClientSecretRef: &mcpv1beta1.SecretKeyRef{Name: "delegate-secret", Key: "credential"},
+				Scopes:          []string{"openid"},
+				Audiences:       []string{"https://resource.example.com"},
+			}},
 			UpstreamProviders: []mcpv1beta1.UpstreamProviderConfig{
 				{
 					Name: "corp-idp",
@@ -1763,8 +2006,22 @@ func TestConvert_AuthServerConfigIntegration(t *testing.T) {
 	// Verify Issuer comes from AuthServerConfig, not IncomingAuth
 	assert.Equal(t, "https://authserver.example.com", runConfig.Issuer)
 
+	// Verify the DCR client cap and /oauth/register rate reach the RunConfig.
+	require.NotNil(t, runConfig.Storage)
+	require.NotNil(t, runConfig.Storage.MaxDCRClients)
+	assert.Equal(t, 500, *runConfig.Storage.MaxDCRClients)
+	require.NotNil(t, runConfig.RegistrationRateLimit)
+	assert.InDelta(t, 3.0/18.0, runConfig.RegistrationRateLimit.RequestsPerSecond, 1e-9)
+	assert.Equal(t, 3, runConfig.RegistrationRateLimit.Burst)
+
 	// Verify AllowedAudiences derived from IncomingAuth OIDC Resource (takes precedence over Audience)
 	assert.Equal(t, []string{"https://resource.example.com"}, runConfig.AllowedAudiences)
+
+	// Verify delegate clients carry only a reserved env-var name into the ConfigMap runtime config.
+	require.Len(t, runConfig.DelegateClients, 1)
+	assert.Equal(t, "TOOLHIVE_DELEGATE_CLIENT_SECRET_0", runConfig.DelegateClients[0].ClientSecretEnvVar)
+	assert.Equal(t, []string{"openid"}, runConfig.DelegateClients[0].Scopes)
+	assert.Equal(t, []string{"https://resource.example.com"}, runConfig.DelegateClients[0].Audiences)
 
 	// Verify upstream is present and uses env var, not file path
 	require.Len(t, runConfig.Upstreams, 1)
@@ -1774,6 +2031,41 @@ func TestConvert_AuthServerConfigIntegration(t *testing.T) {
 		"No file path for secret should be present; env var is used")
 	assert.Equal(t, controllerutil.UpstreamClientSecretEnvVar+"_CORP_IDP",
 		runConfig.Upstreams[0].OIDCConfig.ClientSecretEnvVar)
+}
+
+func TestConvert_DelegateClientInvalidEffectiveAudience(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	resolver := oidcmocks.NewMockResolver(ctrl)
+	resolver.EXPECT().ResolveFromConfigRef(
+		gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
+	).Return(&oidc.OIDCConfig{ResourceURL: "https://allowed.example.com"}, nil)
+
+	converter, err := NewConverter(resolver, newTestK8sClient(t,
+		newTestMCPOIDCConfigInline(&mcpv1beta1.InlineOIDCSharedConfig{})))
+	require.NoError(t, err)
+	vmcp := newTestVMCPServer(&mcpv1beta1.MCPOIDCConfigReference{Name: "test-oidc"})
+	vmcp.Spec.AuthServerConfig = &mcpv1beta1.EmbeddedAuthServerConfig{
+		Issuer: "https://auth.example.com",
+		DelegateClients: []mcpv1beta1.DelegateClientConfig{{
+			ClientID:        "delegate-client",
+			ClientSecretRef: &mcpv1beta1.SecretKeyRef{Name: "delegate-secret", Key: "credential"},
+			Scopes:          []string{"openid"},
+			Audiences:       []string{"https://not-allowed.example.com"},
+		}},
+		UpstreamProviders: []mcpv1beta1.UpstreamProviderConfig{{
+			Name:       "upstream",
+			Type:       mcpv1beta1.UpstreamProviderTypeOIDC,
+			OIDCConfig: &mcpv1beta1.OIDCUpstreamConfig{IssuerURL: "https://idp.example.com", ClientID: "client-id"},
+		}},
+	}
+
+	_, _, err = converter.Convert(context.Background(), vmcp, nil)
+	require.Error(t, err)
+	var validationErr *DelegateClientConfigValidationError
+	require.ErrorAs(t, err, &validationErr)
+	assert.Contains(t, validationErr.Error(), "not-allowed.example.com")
 }
 
 // TestConverter_TelemetryConfigRef tests that Convert uses MCPTelemetryConfig when TelemetryConfigRef is set.
@@ -1984,7 +2276,8 @@ func TestConvertIncomingAuth_PrimaryUpstreamProvider(t *testing.T) {
 			authzConfig: &mcpv1beta1.AuthzConfigRef{
 				Type: "inline",
 				Inline: &mcpv1beta1.InlineAuthzConfig{
-					Policies:                []string{`permit(principal, action, resource);`},
+					Policies: []string{`permit(principal, action, resource);`},
+					//nolint:staticcheck // Exercises conversion of the deprecated field.
 					PrimaryUpstreamProvider: "okta",
 				},
 			},
@@ -2019,7 +2312,8 @@ func TestConvertIncomingAuth_PrimaryUpstreamProvider(t *testing.T) {
 			authzConfig: &mcpv1beta1.AuthzConfigRef{
 				Type: "inline",
 				Inline: &mcpv1beta1.InlineAuthzConfig{
-					Policies:                []string{`permit(principal, action, resource);`},
+					Policies: []string{`permit(principal, action, resource);`},
+					//nolint:staticcheck // Exercises conversion of the deprecated field.
 					PrimaryUpstreamProvider: "github",
 				},
 			},
@@ -2039,7 +2333,8 @@ func TestConvertIncomingAuth_PrimaryUpstreamProvider(t *testing.T) {
 			authzConfig: &mcpv1beta1.AuthzConfigRef{
 				Type: "inline",
 				Inline: &mcpv1beta1.InlineAuthzConfig{
-					Policies:                []string{`permit(principal, action, resource);`},
+					Policies: []string{`permit(principal, action, resource);`},
+					//nolint:staticcheck // Exercises conversion of the deprecated field.
 					PrimaryUpstreamProvider: "okta",
 				},
 			},
@@ -2082,25 +2377,36 @@ func TestConvertIncomingAuth_PrimaryUpstreamProvider(t *testing.T) {
 	}
 }
 
-// TestConverter_PassthroughHeaders verifies that spec.passthroughHeaders is promoted
-// correctly, takes precedence over spec.config.passthroughHeaders, and that the
-// auto-passthrough path (only spec.config.passthroughHeaders set) is preserved.
-func TestConvertSessionStorage_GlobalDefault(t *testing.T) {
-	t.Setenv("TOOLHIVE_DEFAULT_REDIS_ADDR", "global-redis:6379")
+func TestConvertSessionStorage_DefaultSelection(t *testing.T) {
+	t.Parallel()
 
-	vmcp := &mcpv1beta1.VirtualMCPServer{
-		Spec: mcpv1beta1.VirtualMCPServerSpec{
-			// sessionStorage is nil
-		},
+	tests := []struct {
+		name     string
+		defaults *controllerutil.DefaultRedisConfig
+	}{
+		{name: "no injected defaults leaves storage unset"},
+		{name: "injected defaults select global Redis", defaults: &controllerutil.DefaultRedisConfig{Addr: "global-redis:6379"}},
 	}
-	got := convertSessionStorage(vmcp)
-	require.NotNil(t, got)
-	assert.Equal(t, mcpv1beta1.SessionStorageProviderRedis, got.Provider)
-	assert.Equal(t, "global-redis:6379", got.Address)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			vmcp := &mcpv1beta1.VirtualMCPServer{Spec: mcpv1beta1.VirtualMCPServerSpec{}}
+			got, err := convertSessionStorage(vmcp, tt.defaults)
+			require.NoError(t, err)
+			if tt.defaults == nil {
+				assert.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			assert.Equal(t, mcpv1beta1.SessionStorageProviderRedis, got.Provider)
+			assert.Equal(t, "global-redis:6379", got.Address)
+		})
+	}
 }
 
 func TestConvertSessionStorage_SpecTakesPrecedence(t *testing.T) {
-	t.Setenv("TOOLHIVE_DEFAULT_REDIS_ADDR", "global-redis:6379")
+	t.Parallel()
+	defaults := &controllerutil.DefaultRedisConfig{Addr: "global-redis:6379"}
 
 	vmcp := &mcpv1beta1.VirtualMCPServer{
 		Spec: mcpv1beta1.VirtualMCPServerSpec{
@@ -2110,11 +2416,61 @@ func TestConvertSessionStorage_SpecTakesPrecedence(t *testing.T) {
 			},
 		},
 	}
-	got := convertSessionStorage(vmcp)
+	got, err := convertSessionStorage(vmcp, defaults)
+	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, "local-redis:6379", got.Address)
 }
 
+// TestConvertSessionStorage_ScopesKeyPrefix checks that every VirtualMCPServer
+// gets its own session key space, so vMCPs sharing a Redis never resume,
+// rewrite or delete each other's session records.
+func TestConvertSessionStorage_ScopesKeyPrefix(t *testing.T) {
+	t.Parallel()
+
+	redisSpec := func(prefix string) *mcpv1beta1.SessionStorageConfig {
+		return &mcpv1beta1.SessionStorageConfig{
+			Provider: mcpv1beta1.SessionStorageProviderRedis, Address: "redis:6379", KeyPrefix: prefix,
+		}
+	}
+	tests := []struct {
+		name      string
+		namespace string
+		vmcpName  string
+		storage   *mcpv1beta1.SessionStorageConfig
+		defaults  *controllerutil.DefaultRedisConfig
+		want      string
+	}{
+		{name: "explicit redis without a prefix uses the vMCP default", namespace: "team-a", vmcpName: "gw",
+			storage: redisSpec(""), want: "thv:vmcp:session:{virtualmcpserver:team-a:gw}:"},
+		{name: "explicit prefix is kept as the base", namespace: "team-a", vmcpName: "gw",
+			storage: redisSpec("myapp:"), want: "myapp:{virtualmcpserver:team-a:gw}:"},
+		{name: "same name in another namespace is distinct", namespace: "team-b", vmcpName: "gw",
+			storage: redisSpec("myapp:"), want: "myapp:{virtualmcpserver:team-b:gw}:"},
+		{name: "prefix without a trailing colon becomes valid", namespace: "team-a", vmcpName: "gw",
+			storage: redisSpec("myapp"), want: "myapp{virtualmcpserver:team-a:gw}:"},
+		{name: "global default Redis is scoped too", namespace: "team-a", vmcpName: "gw",
+			defaults: &controllerutil.DefaultRedisConfig{Addr: "global-redis:6379"},
+			want:     "thv:vmcp:session:{virtualmcpserver:team-a:gw}:"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			vmcp := &mcpv1beta1.VirtualMCPServer{
+				ObjectMeta: metav1.ObjectMeta{Name: tt.vmcpName, Namespace: tt.namespace},
+				Spec:       mcpv1beta1.VirtualMCPServerSpec{SessionStorage: tt.storage},
+			}
+			got, err := convertSessionStorage(vmcp, tt.defaults)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, tt.want, got.KeyPrefix)
+		})
+	}
+}
+
+// TestConverter_PassthroughHeaders verifies that spec.passthroughHeaders is promoted
+// correctly, takes precedence over spec.config.passthroughHeaders, and that the
+// auto-passthrough path (only spec.config.passthroughHeaders set) is preserved.
 func TestConverter_PassthroughHeaders(t *testing.T) {
 	t.Parallel()
 
@@ -2153,4 +2509,158 @@ func TestConverter_PassthroughHeaders(t *testing.T) {
 			assert.Equal(t, tt.want, config.PassthroughHeaders)
 		})
 	}
+}
+
+// TestConverter_Instructions verifies that spec.instructions reaches the vMCP
+// config and that a value set only in spec.config.instructions is preserved.
+// Admission rejects setting both.
+func TestConverter_Instructions(t *testing.T) {
+	t.Parallel()
+
+	topLevel := &instructions.Config{Mode: instructions.ModePrepend, Value: "top"}
+	configLevel := &instructions.Config{Mode: instructions.ModeReplace, Value: "config"}
+	tests := []struct {
+		name     string
+		topLevel *instructions.Config // spec.instructions
+		config   *instructions.Config // spec.config.instructions
+		want     *instructions.Config
+	}{
+		{name: "top-level only", topLevel: topLevel, want: topLevel},
+		{name: "config-level only is preserved", config: configLevel, want: configLevel},
+		{name: "neither set produces nil"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			vmcp := v1beta1test.NewVirtualMCPServer("test-vmcp", "default",
+				v1beta1test.WithVMCPGroupRef("test-group"),
+				v1beta1test.WithVMCPIncomingAuth(&mcpv1beta1.IncomingAuthConfig{Type: "anonymous"}),
+				v1beta1test.WithVMCPConfig(vmcpconfig.Config{Instructions: tt.config.DeepCopy()}),
+				v1beta1test.MutateVMCP(func(v *mcpv1beta1.VirtualMCPServer) {
+					v.Spec.Instructions = tt.topLevel.DeepCopy()
+				}),
+			)
+			converter := newTestConverter(t, newNoOpMockResolver(t))
+			ctx := log.IntoContext(context.Background(), logr.Discard())
+			config, _, err := converter.Convert(ctx, vmcp, nil)
+			require.NoError(t, err)
+			require.NotNil(t, config)
+			assert.Equal(t, tt.want, config.Instructions)
+		})
+	}
+}
+
+func TestConvertSessionStorage_GlobalTLS(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		storage  *mcpv1beta1.SessionStorageConfig
+		globalCA string
+		wantAddr string
+		wantTLS  *redisconfig.TLSConfig
+	}{
+		{name: "global system roots", wantAddr: "global-redis:6380", wantTLS: &redisconfig.TLSConfig{}},
+		{name: "global private CA", globalCA: "global-ca", wantAddr: "global-redis:6380",
+			wantTLS: &redisconfig.TLSConfig{CACertFile: "/etc/toolhive/session-redis-tls/ca.crt"}},
+		{name: "explicit plaintext does not inherit TLS", globalCA: "global-ca",
+			storage: &mcpv1beta1.SessionStorageConfig{Provider: "redis", Address: "local-redis:6379"}, wantAddr: "local-redis:6379"},
+		{name: "explicit system roots do not inherit CA", globalCA: "global-ca",
+			storage:  &mcpv1beta1.SessionStorageConfig{Provider: "redis", Address: "local-redis:6380", TLS: &mcpv1beta1.RedisTLSConfig{}},
+			wantAddr: "local-redis:6380", wantTLS: &redisconfig.TLSConfig{}},
+		{name: "explicit CA overrides global CA", globalCA: "global-ca",
+			storage: &mcpv1beta1.SessionStorageConfig{Provider: "redis", Address: "local-redis:6380", TLS: &mcpv1beta1.RedisTLSConfig{
+				CACertSecretRef: &mcpv1beta1.SecretKeyRef{Name: "local-ca", Key: "local.pem"}}},
+			wantAddr: "local-redis:6380", wantTLS: &redisconfig.TLSConfig{CACertFile: "/etc/toolhive/session-redis-tls/ca.crt"}},
+		{name: "memory retains existing global fallback", globalCA: "global-ca",
+			storage: &mcpv1beta1.SessionStorageConfig{Provider: "memory"}, wantAddr: "global-redis:6380",
+			wantTLS: &redisconfig.TLSConfig{CACertFile: "/etc/toolhive/session-redis-tls/ca.crt"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			defaults := &controllerutil.DefaultRedisConfig{Addr: "global-redis:6380", TLS: &mcpv1beta1.RedisTLSConfig{}}
+			if tt.globalCA != "" {
+				defaults.TLS.CACertSecretRef = &mcpv1beta1.SecretKeyRef{Name: tt.globalCA, Key: "ca.crt"}
+			}
+			before := tt.storage.DeepCopy()
+			server := v1beta1test.NewVirtualMCPServer("vmcp", "default", v1beta1test.WithVMCPSessionStorage(tt.storage))
+			got, err := convertSessionStorage(server, defaults)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, "redis", got.Provider)
+			assert.Equal(t, tt.wantAddr, got.Address)
+			assert.Equal(t, tt.wantTLS, got.TLS)
+			assert.Equal(t, before, server.Spec.SessionStorage)
+		})
+	}
+}
+
+// TestConvertExternalAuthConfigToStrategy_OBOUsesPerConfigSecretEnv verifies
+// the inline outgoing-auth path points each OBO backend at its own client
+// secret env var, so two OBO backends in one vMCP pod never collide.
+func TestConvertExternalAuthConfigToStrategy_OBOUsesPerConfigSecretEnv(t *testing.T) {
+	t.Parallel()
+
+	newOBO := func(name string) *mcpv1beta1.MCPExternalAuthConfig {
+		return &mcpv1beta1.MCPExternalAuthConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: mcpv1beta1.MCPExternalAuthConfigSpec{
+				Type: mcpv1beta1.ExternalAuthTypeOBO,
+				OBO: &mcpv1beta1.OBOConfig{
+					TenantID:        "contoso.onmicrosoft.com",
+					ClientID:        "client-id",
+					ClientSecretRef: &mcpv1beta1.SecretKeyRef{Name: name + "-secret", Key: "client-secret"},
+					Audience:        "api://backend/.default",
+				},
+			},
+		}
+	}
+
+	converter := newTestConverter(t, newNoOpMockResolver(t))
+	first, err := converter.convertExternalAuthConfigToStrategy(t.Context(), newOBO("obo-a"))
+	require.NoError(t, err)
+	second, err := converter.convertExternalAuthConfigToStrategy(t.Context(), newOBO("obo-b"))
+	require.NoError(t, err)
+
+	require.NotNil(t, first.OBO)
+	require.NotNil(t, second.OBO)
+	assert.Equal(t, controllerutil.GenerateUniqueOBOSecretEnvVarName("obo-a"), first.OBO.ClientSecretEnv)
+	assert.Equal(t, controllerutil.GenerateUniqueOBOSecretEnvVarName("obo-b"), second.OBO.ClientSecretEnv)
+	assert.NotEqual(t, first.OBO.ClientSecretEnv, second.OBO.ClientSecretEnv)
+	assert.Empty(t, first.OBO.ClientSecret)
+}
+
+// TestConvertExternalAuthConfigToStrategy_XAAUsesMountedSecretEnv verifies the
+// converter names the same per-config env vars for an xaa override that the
+// Deployment mounts, so a discovered-mode per-backend override can read its
+// client secrets at runtime.
+func TestConvertExternalAuthConfigToStrategy_XAAUsesMountedSecretEnv(t *testing.T) {
+	t.Parallel()
+
+	xaa := &mcpv1beta1.MCPExternalAuthConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "xaa-auth", Namespace: "default"},
+		Spec: mcpv1beta1.MCPExternalAuthConfigSpec{
+			Type: mcpv1beta1.ExternalAuthTypeXAA,
+			XAA: &mcpv1beta1.XAASpec{
+				IDPTokenURL:           "https://idp.example.com/token",
+				IDPClientID:           "idp-client",
+				IDPClientSecretRef:    &mcpv1beta1.SecretKeyRef{Name: "idp-secret", Key: "client-secret"},
+				TargetTokenURL:        "https://target.example.com/token",
+				TargetClientID:        "target-client",
+				TargetClientSecretRef: &mcpv1beta1.SecretKeyRef{Name: "target-secret", Key: "client-secret"},
+				TargetAudience:        "https://target.example.com",
+			},
+		},
+	}
+
+	converter := newTestConverter(t, newNoOpMockResolver(t))
+	strategy, err := converter.convertExternalAuthConfigToStrategy(t.Context(), xaa)
+	require.NoError(t, err)
+
+	require.NotNil(t, strategy.XAA)
+	assert.Equal(t, controllerutil.GenerateUniqueXAAIDPSecretEnvVarName("xaa-auth"), strategy.XAA.IDPClientSecretEnv)
+	assert.Equal(t, controllerutil.GenerateUniqueXAATargetSecretEnvVarName("xaa-auth"), strategy.XAA.TargetClientSecretEnv)
+	assert.Empty(t, strategy.XAA.IDPClientSecret)
+	assert.Empty(t, strategy.XAA.TargetClientSecret)
 }

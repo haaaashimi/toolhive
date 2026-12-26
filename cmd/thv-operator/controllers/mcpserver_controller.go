@@ -29,16 +29,20 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	mcpv1alpha1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1alpha1"
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	ctrlutil "github.com/stacklok/toolhive/cmd/thv-operator/pkg/controllerutil"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/externalauthsupport"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/imagepullsecrets"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/rbac"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/runconfig/configmap/checksum"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/validation"
@@ -54,63 +58,83 @@ type MCPServerReconciler struct {
 	Scheme           *runtime.Scheme
 	Recorder         events.EventRecorder
 	PlatformDetector *ctrlutil.SharedPlatformDetector
+	// DefaultRedisConfig is the read-only global Redis snapshot loaded at startup.
+	// Nil means no global fallback is configured.
+	DefaultRedisConfig *ctrlutil.DefaultRedisConfig
 	// ImagePullSecretsDefaults are cluster-wide defaults sourced from the
 	// operator chart that are merged with the per-CR imagePullSecrets when
 	// constructing workloads. The zero value is a usable empty Defaults.
 	ImagePullSecretsDefaults imagepullsecrets.Defaults
+	// APIReader reads from the API server, bypassing the informer cache. It
+	// confirms that a workload object is really missing before the operator
+	// creates it. Nil falls back to the cached client.
+	APIReader client.Reader
 }
 
-// defaultRBACRules are the default RBAC rules that the
-// ToolHive ProxyRunner and/or MCP server needs to have in order to run.
-// These permissions are needed for MCPServer which deploys and manages MCP server containers.
-var defaultRBACRules = []rbacv1.PolicyRule{
-	{
-		APIGroups: []string{"apps"},
-		Resources: []string{"statefulsets"},
-		Verbs:     []string{"get", "list", "watch", "create", "update", "patch", "delete"},
-	},
-	{
-		APIGroups: []string{""},
-		Resources: []string{"services"},
-		Verbs:     []string{"get", "list", "watch", "create", "update", "patch", "delete"},
-	},
-	{
-		APIGroups: []string{""},
-		Resources: []string{"pods"},
-		Verbs:     []string{"get", "list", "watch"},
-	},
-	{
-		APIGroups: []string{""},
-		Resources: []string{"pods/log"},
-		Verbs:     []string{"get"},
-	},
-	{
-		APIGroups: []string{""},
-		Resources: []string{"pods/attach"},
-		Verbs:     []string{"create", "get"},
-	},
-	{
-		APIGroups: []string{""},
-		Resources: []string{"configmaps"},
-		Verbs:     []string{"get", "list", "watch"},
-	},
+// proxyRunnerRBACRules returns the Role rules for an MCPServer's proxy runner.
+//
+// The proxy runner server-side applies the workload StatefulSet and Services
+// that ensureWorkloadObjects creates, so it gets get, watch and patch on those
+// objects by name and no create: RBAC cannot limit create by resourceNames, so a
+// create grant would cover every StatefulSet and Service in the namespace.
+//
+// The two Services also get delete, still by name. The runner's apply sets each
+// Service's owner reference to the current StatefulSet, and with the
+// OwnerReferencesPermissionEnforcement admission plugin any change to an owner
+// reference needs delete on the object. Without it the runner cannot re-own a
+// Service whose owner reference is stale or gone, for example after the
+// StatefulSet was deleted with --cascade=orphan and recreated. The runner never
+// deletes either Service. The StatefulSet's owner reference is set by the
+// operator, so the StatefulSet gets no delete.
+//
+// Pods stay read-only and unnamed, because the runner finds its pod by label. The
+// runner reads its RunConfig from a mounted volume and never reads pod logs
+// (it looks up pods by the StatefulSet name, which matches no pod), so it gets
+// no ConfigMap, Secret or pods/log access.
+//
+// pods/attach is granted for stdio only, on the StatefulSet's single pod. The
+// proxy runner attaches to the MCP server's stdio (Client.AttachToWorkload) only
+// for the stdio transport; the HTTP transports speak to the pod over the network.
+// An empty transport is treated as stdio: the CRD defaults the field to stdio,
+// so an object can only reach here with an empty value if it predates that
+// default or was built in Go.
+func proxyRunnerRBACRules(name, mcpTransport string) []rbacv1.PolicyRule {
+	rules := []rbacv1.PolicyRule{
+		{
+			APIGroups:     []string{"apps"},
+			Resources:     []string{"statefulsets"},
+			ResourceNames: []string{name},
+			Verbs:         []string{"get", "watch", "patch"},
+		},
+		{
+			APIGroups:     []string{""},
+			Resources:     []string{"services"},
+			ResourceNames: []string{workloadServiceName(name), workloadHeadlessServiceName(name)},
+			Verbs:         []string{"get", "patch", "delete"},
+		},
+		{
+			APIGroups: []string{""},
+			Resources: []string{"pods"},
+			Verbs:     []string{"get", "list", "watch"},
+		},
+	}
+	if mcpTransport == stdioTransport || mcpTransport == "" {
+		rules = append(rules, rbacv1.PolicyRule{
+			APIGroups:     []string{""},
+			Resources:     []string{"pods/attach"},
+			ResourceNames: []string{name + "-0"},
+			Verbs:         []string{"create", "get"},
+		})
+	}
+	return rules
 }
 
-// remoteProxyRBACRules defines minimal RBAC permissions for MCPRemoteProxy.
-// Remote proxies only connect to external MCP servers and do not deploy containers,
-// so they only need read access to ConfigMaps and Secrets (for OIDC/token exchange).
-var remoteProxyRBACRules = []rbacv1.PolicyRule{
-	{
-		APIGroups: []string{""},
-		Resources: []string{"configmaps"},
-		Verbs:     []string{"get", "list", "watch"},
-	},
-	{
-		APIGroups: []string{""},
-		Resources: []string{"secrets"},
-		Verbs:     []string{"get", "list", "watch"},
-	},
-}
+// remoteProxyRBACRules is empty: an MCPRemoteProxy makes no Kubernetes API
+// calls. Its RunConfig is a mounted ConfigMap volume and the Secrets it uses
+// reach it as secretKeyRef environment variables, both resolved by the kubelet.
+// The Role is still created so that a Role left by an earlier version loses its
+// rules on upgrade.
+var remoteProxyRBACRules []rbacv1.PolicyRule
 
 // mcpContainerName is the name of the mcp container used in pod templates
 const mcpContainerName = "mcp"
@@ -144,6 +168,11 @@ const defaultTerminationGracePeriodSeconds = int64(30)
 
 const stdioTransport = "stdio"
 
+const (
+	permissionProfileUnsupportedEventReason = "PermissionProfileUnsupported"
+	permissionProfileUnsupportedEventAction = "IgnorePermissionProfile"
+)
+
 // detectPlatform detects the Kubernetes platform type (Kubernetes vs OpenShift)
 // It uses the shared platform detector to ensure detection is only performed once and cached
 func (r *MCPServerReconciler) detectPlatform(ctx context.Context) (kubernetes.Platform, error) {
@@ -170,6 +199,89 @@ func (r *MCPServerReconciler) detectPlatform(ctx context.Context) (kubernetes.Pl
 // +kubebuilder:rbac:groups="",resources=pods/attach,verbs=create;get
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 
+// handleInvalidEmbeddedAuthServerConfig records an invalid embedded auth server
+// configuration as terminal. Failures to persist status remain retryable.
+func (r *MCPServerReconciler) handleInvalidEmbeddedAuthServerConfig(
+	ctx context.Context,
+	mcpServer *mcpv1beta1.MCPServer,
+	invalidConfigErr *ctrlutil.InvalidEmbeddedAuthServerConfigError,
+) error {
+	return ctrlutil.MutateAndPatchStatus(ctx, r.Client, mcpServer, func(server *mcpv1beta1.MCPServer) {
+		server.Status.Phase = mcpv1beta1.MCPServerPhaseFailed
+		server.Status.Message = fmt.Sprintf("Failed to build configuration: %s", invalidConfigErr)
+		server.Status.ObservedGeneration = server.Generation
+		setReadyCondition(server, metav1.ConditionFalse, mcpv1beta1.ConditionReasonNotReady, server.Status.Message)
+
+		if invalidConfigErr.Source == ctrlutil.EmbeddedAuthServerConfigSourceAuthServerRef {
+			meta.SetStatusCondition(&server.Status.Conditions, metav1.Condition{
+				Type:               mcpv1beta1.ConditionTypeAuthServerRefValidated,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: server.Generation,
+				Reason:             mcpv1beta1.ConditionReasonAuthServerRefInvalidConfig,
+				Message:            invalidConfigErr.Error(),
+			})
+		}
+		if invalidConfigErr.Source == ctrlutil.EmbeddedAuthServerConfigSourceExternalAuthConfigRef {
+			meta.SetStatusCondition(&server.Status.Conditions, metav1.Condition{
+				Type:               mcpv1beta1.ConditionTypeExternalAuthConfigValidated,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: server.Generation,
+				Reason:             mcpv1beta1.ConditionReasonInvalidConfig,
+				Message:            invalidConfigErr.Error(),
+			})
+		}
+	})
+}
+
+// handleInvalidCABundle records an invalid CA bundle as terminal
+// on conditionType, which the caller picks because it knows which reference the
+// bundle was reached through. err must be the full error returned by the
+// caller's validation call (not the unwrapped *InvalidCABundleError), so the
+// field-path prefix added by ValidateEmbeddedAuthServerCABundles (e.g.
+// "trustedIssuers[0] (...) caBundleRef:") reaches the status message. Failures
+// to persist status remain retryable.
+func (r *MCPServerReconciler) handleInvalidCABundle(
+	ctx context.Context,
+	mcpServer *mcpv1beta1.MCPServer,
+	conditionType string,
+	err error,
+) error {
+	return ctrlutil.MutateAndPatchStatus(ctx, r.Client, mcpServer, func(server *mcpv1beta1.MCPServer) {
+		server.Status.Phase = mcpv1beta1.MCPServerPhaseFailed
+		server.Status.Message = fmt.Sprintf("Failed to build configuration: %s", err)
+		server.Status.ObservedGeneration = server.Generation
+		setReadyCondition(server, metav1.ConditionFalse, mcpv1beta1.ConditionReasonNotReady, server.Status.Message)
+		meta.SetStatusCondition(&server.Status.Conditions, metav1.Condition{
+			Type:               conditionType,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: server.Generation,
+			Reason:             mcpv1beta1.ConditionReasonInvalidCABundle,
+			Message:            ctrlutil.InvalidCABundleMessage(err),
+		})
+	})
+}
+
+// markExternalAuthConfigFailed records a handleExternalAuthConfig failure as
+// Phase=Failed / Ready=False, alongside the ExternalAuthConfigValidated
+// condition the handler already set in memory. It keeps the full-object status
+// Update the other MCPServer config handlers use, so the in-memory conditions
+// are persisted with it. The write is skipped when the status is unchanged from
+// originalStatus, so a terminal failure that is not requeued does not rewrite
+// the same status on every reconcile.
+func (r *MCPServerReconciler) markExternalAuthConfigFailed(
+	ctx context.Context,
+	mcpServer *mcpv1beta1.MCPServer,
+	originalStatus mcpv1beta1.MCPServerStatus,
+	err error,
+) error {
+	mcpServer.Status.Phase = mcpv1beta1.MCPServerPhaseFailed
+	setReadyCondition(mcpServer, metav1.ConditionFalse, mcpv1beta1.ConditionReasonNotReady, err.Error())
+	if equality.Semantic.DeepEqual(originalStatus, mcpServer.Status) {
+		return nil
+	}
+	return r.Status().Update(ctx, mcpServer)
+}
+
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
 //
@@ -191,6 +303,7 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		ctxLogger.Error(err, "Failed to get MCPServer")
 		return ctrl.Result{}, err
 	}
+	originalStatus := mcpServer.DeepCopy().Status
 
 	// Check if the MCPServer instance is marked to be deleted — do this before
 	// any validation or external API calls to avoid unnecessary work during deletion
@@ -209,6 +322,8 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, nil
 	}
 
+	r.emitPermissionProfileUnsupportedEvent(mcpServer)
+
 	// Add finalizer for this CR
 	if !controllerutil.ContainsFinalizer(mcpServer, MCPServerFinalizerName) {
 		if err := ctrlutil.MutateAndPatchSpec(ctx, r.Client, mcpServer, func(m *mcpv1beta1.MCPServer) {
@@ -220,10 +335,14 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// Check if the restart annotation has been updated and trigger a rolling restart if needed
 	if shouldTriggerRestart, err := r.handleRestartAnnotation(ctx, mcpServer); err != nil {
+		if ownership.IsNotControlled(err) {
+			return r.handleResourceNotOwned(ctx, mcpServer, err)
+		}
 		ctxLogger.Error(err, "Failed to handle restart annotation")
 		return ctrl.Result{}, err
 	} else if shouldTriggerRestart {
 		// Return and requeue to avoid double-processing after triggering restart
+		//nolint:staticcheck // Requeue preserves the controller's existing rate-limited update behavior.
 		return ctrl.Result{Requeue: true}, nil
 	}
 
@@ -274,12 +393,38 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// Check if MCPExternalAuthConfig is referenced and handle it
 	if err := r.handleExternalAuthConfig(ctx, mcpServer); err != nil {
+		var invalidCABundleErr *ctrlutil.InvalidCABundleError
+		if stderrors.As(err, &invalidCABundleErr) {
+			if statusErr := r.handleInvalidCABundle(
+				ctx, mcpServer, mcpv1beta1.ConditionTypeExternalAuthConfigValidated, err); statusErr != nil {
+				ctxLogger.Error(statusErr, "Failed to update MCPServer status after invalid CA bundle")
+				return ctrl.Result{}, statusErr
+			}
+			return ctrl.Result{}, nil
+		}
+
+		// A spec defect the user must fix (e.g. obo without incoming OIDC) is
+		// recorded on status and not requeued; only a failed status write is
+		// retried.
+		var validationErr *obo.ValidationError
+		if stderrors.As(err, &validationErr) {
+			if statusErr := r.markExternalAuthConfigFailed(ctx, mcpServer, originalStatus, err); statusErr != nil {
+				ctxLogger.Error(statusErr, "Failed to update MCPServer status after MCPExternalAuthConfig error")
+				return ctrl.Result{}, statusErr
+			}
+			return ctrl.Result{}, nil
+		}
+
 		ctxLogger.Error(err, "Failed to handle MCPExternalAuthConfig")
-		// Update status to reflect the error
-		mcpServer.Status.Phase = mcpv1beta1.MCPServerPhaseFailed
-		setReadyCondition(mcpServer, metav1.ConditionFalse, mcpv1beta1.ConditionReasonNotReady, err.Error())
-		if statusErr := r.Status().Update(ctx, mcpServer); statusErr != nil {
+		if statusErr := r.markExternalAuthConfigFailed(ctx, mcpServer, originalStatus, err); statusErr != nil {
 			ctxLogger.Error(statusErr, "Failed to update MCPServer status after MCPExternalAuthConfig error")
+			return ctrl.Result{}, statusErr
+		}
+		if isTerminalExternalAuthError(err) {
+			// A consumer/type incompatibility is a configuration error. A spec or
+			// referenced-config change will enqueue reconciliation; retrying the
+			// same generation cannot heal the resource.
+			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
 	}
@@ -298,6 +443,16 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// Check if authServerRef is referenced and handle config hash tracking
 	if err := r.handleAuthServerRef(ctx, mcpServer); err != nil {
+		var invalidCABundleErr *ctrlutil.InvalidCABundleError
+		if stderrors.As(err, &invalidCABundleErr) {
+			if statusErr := r.handleInvalidCABundle(
+				ctx, mcpServer, mcpv1beta1.ConditionTypeAuthServerRefValidated, err); statusErr != nil {
+				ctxLogger.Error(statusErr, "Failed to update MCPServer status after invalid CA bundle")
+				return ctrl.Result{}, statusErr
+			}
+			return ctrl.Result{}, nil
+		}
+
 		ctxLogger.Error(err, "Failed to handle authServerRef")
 		mcpServer.Status.Phase = mcpv1beta1.MCPServerPhaseFailed
 		setReadyCondition(mcpServer, metav1.ConditionFalse, mcpv1beta1.ConditionReasonNotReady, err.Error())
@@ -329,14 +484,21 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 
-	// Update the MCPServer status with the pod status
-	if err := r.updateMCPServerStatus(ctx, mcpServer); err != nil {
-		ctxLogger.Error(err, "Failed to update MCPServer status")
+	// Every ownership check (the workload children here; RBAC objects and
+	// ConfigMaps below) runs before the pod-based status pass, so a conflict is
+	// reported by a single status write instead of alternating with the phase
+	// that pass computes.
+	if err := r.checkWorkloadOwnership(ctx, mcpServer); ownership.IsNotControlled(err) {
+		return r.handleResourceNotOwned(ctx, mcpServer, err)
+	} else if err != nil {
 		return ctrl.Result{}, err
 	}
 
 	// check if the RBAC resources are in place for the MCP server
 	if err := r.ensureRBACResources(ctx, mcpServer); err != nil {
+		if ownership.IsNotControlled(err) {
+			return r.handleResourceNotOwned(ctx, mcpServer, err)
+		}
 		ctxLogger.Error(err, "Failed to ensure RBAC resources")
 		mcpServer.Status.Phase = mcpv1beta1.MCPServerPhaseFailed
 		mcpServer.Status.Message = fmt.Sprintf("Failed to ensure RBAC resources: %s", err.Error())
@@ -349,6 +511,9 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// Ensure authorization ConfigMap for inline configuration
 	if err := r.ensureAuthzConfigMap(ctx, mcpServer); err != nil {
+		if ownership.IsNotControlled(err) {
+			return r.handleResourceNotOwned(ctx, mcpServer, err)
+		}
 		ctxLogger.Error(err, "Failed to ensure authorization ConfigMap")
 		mcpServer.Status.Phase = mcpv1beta1.MCPServerPhaseFailed
 		mcpServer.Status.Message = fmt.Sprintf("Failed to ensure authorization ConfigMap: %s", err.Error())
@@ -361,6 +526,18 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// Ensure RunConfig ConfigMap exists and is up to date
 	if err := r.ensureRunConfigConfigMap(ctx, mcpServer); err != nil {
+		if ownership.IsNotControlled(err) {
+			return r.handleResourceNotOwned(ctx, mcpServer, err)
+		}
+		var invalidConfigErr *ctrlutil.InvalidEmbeddedAuthServerConfigError
+		if stderrors.As(err, &invalidConfigErr) {
+			if statusErr := r.handleInvalidEmbeddedAuthServerConfig(ctx, mcpServer, invalidConfigErr); statusErr != nil {
+				ctxLogger.Error(statusErr, "Failed to update MCPServer status after invalid embedded auth server configuration")
+				return ctrl.Result{}, statusErr
+			}
+			return ctrl.Result{}, nil
+		}
+
 		ctxLogger.Error(err, "Failed to ensure RunConfig ConfigMap")
 		mcpServer.Status.Phase = mcpv1beta1.MCPServerPhaseFailed
 		mcpServer.Status.Message = fmt.Sprintf("Failed to build configuration: %s", err.Error())
@@ -368,6 +545,12 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		if statusErr := r.Status().Update(ctx, mcpServer); statusErr != nil {
 			ctxLogger.Error(statusErr, "Failed to update MCPServer status after RunConfig error")
 		}
+		return ctrl.Result{}, err
+	}
+
+	// Update the MCPServer status with the pod status
+	if err := r.updateMCPServerStatus(ctx, mcpServer); err != nil {
+		ctxLogger.Error(err, "Failed to update MCPServer status")
 		return ctrl.Result{}, err
 	}
 
@@ -407,6 +590,18 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			}
 			return ctrl.Result{}, err
 		}
+		// Create the workload objects before the proxy-runner starts: it can
+		// apply onto them but not create them.
+		if _, _, err := r.ensureWorkloadObjects(ctx, mcpServer); err != nil {
+			ctxLogger.Error(err, "Failed to create workload objects")
+			mcpServer.Status.Phase = mcpv1beta1.MCPServerPhaseFailed
+			mcpServer.Status.Message = fmt.Sprintf("Failed to create workload objects: %s", err.Error())
+			setReadyCondition(mcpServer, metav1.ConditionFalse, mcpv1beta1.ConditionReasonNotReady, mcpServer.Status.Message)
+			if statusErr := r.Status().Update(ctx, mcpServer); statusErr != nil {
+				ctxLogger.Error(statusErr, "Failed to update MCPServer status after workload object creation failure")
+			}
+			return ctrl.Result{}, err
+		}
 		ctxLogger.Info("Creating a new Deployment", "Deployment.Namespace", dep.Namespace, "Deployment.Name", dep.Name)
 		err = r.Create(ctx, dep)
 		if err != nil {
@@ -420,10 +615,15 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			return ctrl.Result{}, err
 		}
 		// Deployment created successfully - return and requeue
+		//nolint:staticcheck // Requeue preserves the controller's existing rate-limited update behavior.
 		return ctrl.Result{Requeue: true}, nil
 	} else if err != nil {
 		ctxLogger.Error(err, "Failed to get Deployment")
 		return ctrl.Result{}, err
+	}
+	// Every update below writes this Deployment, so check the object actually read.
+	if err := ownership.RequireControlledBy(deployment, mcpServer); err != nil {
+		return r.handleResourceNotOwned(ctx, mcpServer, err)
 	}
 
 	// Enforce stdio transport replica cap: stdio requires 1:1 proxy-to-backend
@@ -440,16 +640,24 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			return ctrl.Result{}, err
 		}
 		// Spec updated - return and requeue
+		//nolint:staticcheck // Requeue preserves the controller's existing rate-limited update behavior.
 		return ctrl.Result{Requeue: true}, nil
 	}
 
 	// Check if the Service already exists, if not create a new one
 	serviceName := ctrlutil.CreateProxyServiceName(mcpServer.Name)
+	tlsListener, err := ctrlutil.ResolveTLSListenerEnabled(
+		ctx, r.Client, mcpServer.Namespace, mcpServer.Spec.ExternalAuthConfigRef, mcpServer.Spec.AuthServerRef,
+	)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
 	service := &corev1.Service{}
 	err = r.Get(ctx, types.NamespacedName{Name: serviceName, Namespace: mcpServer.Namespace}, service)
 	if err != nil && errors.IsNotFound(err) {
 		// Define a new service
-		svc := r.serviceForMCPServer(ctx, mcpServer)
+		svc := r.serviceForMCPServer(ctx, mcpServer, tlsListener)
 		if svc == nil {
 			ctxLogger.Error(nil, "Failed to create Service object")
 			return ctrl.Result{}, fmt.Errorf("failed to create Service object")
@@ -461,10 +669,14 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			return ctrl.Result{}, err
 		}
 		// Service created successfully - return and requeue
+		//nolint:staticcheck // Requeue preserves the controller's existing rate-limited create behavior.
 		return ctrl.Result{Requeue: true}, nil
 	} else if err != nil {
 		ctxLogger.Error(err, "Failed to get Service")
 		return ctrl.Result{}, err
+	}
+	if err := ownership.RequireControlledBy(service, mcpServer); err != nil {
+		return r.handleResourceNotOwned(ctx, mcpServer, err)
 	}
 
 	// Update the MCPServer status with the service URL including transport-specific path
@@ -502,6 +714,8 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			}
 			return ctrl.Result{}, err
 		}
+		newDeployment.Spec.Template.Annotations = ctrlutil.PreserveKubectlRestartedAt(
+			newDeployment.Spec.Template.Annotations, deployment.Spec.Template.Annotations)
 		deployment.Spec.Template = newDeployment.Spec.Template
 		deployment.Spec.Selector = newDeployment.Spec.Selector
 		deployment.Labels = newDeployment.Labels
@@ -517,13 +731,14 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			return ctrl.Result{}, err
 		}
 		// Spec updated - return and requeue
+		//nolint:staticcheck // Requeue preserves the controller's existing rate-limited update behavior.
 		return ctrl.Result{Requeue: true}, nil
 	}
 
 	// Check if the service spec changed
-	if serviceNeedsUpdate(service, mcpServer) {
+	if serviceNeedsUpdate(service, mcpServer, tlsListener) {
 		// Update the service
-		newService := r.serviceForMCPServer(ctx, mcpServer)
+		newService := r.serviceForMCPServer(ctx, mcpServer, tlsListener)
 		service.Spec.Ports = newService.Spec.Ports
 		service.Spec.SessionAffinity = newService.Spec.SessionAffinity
 		// Merge (not replace) Labels/Annotations so keys written by external controllers
@@ -537,10 +752,41 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			return ctrl.Result{}, err
 		}
 		// Spec updated - return and requeue
+		//nolint:staticcheck // Requeue preserves the controller's existing rate-limited update behavior.
 		return ctrl.Result{Requeue: true}, nil
 	}
 
+	if result, err := r.ensureWorkloadStatefulSet(ctx, mcpServer, deployment); ownership.IsNotControlled(err) {
+		return r.handleResourceNotOwned(ctx, mcpServer, err)
+	} else if err != nil {
+		ctxLogger.Error(err, "Failed to ensure workload StatefulSet")
+		return ctrl.Result{}, err
+	} else if result.RequeueAfter > 0 {
+		return result, nil
+	}
+
 	return ctrl.Result{}, nil
+}
+
+// emitPermissionProfileUnsupportedEvent emits a Warning when an MCPServer
+// configures the deprecated spec.permissionProfile field. The operator keeps
+// the field for API compatibility but does not apply it to Kubernetes
+// workloads.
+//
+// The generation==observedGeneration guard suppresses the event after a
+// successful reconcile advances status. Retries that fail before
+// observedGeneration is updated can re-emit; Kubernetes event aggregation
+// is the practical dedupe in that window.
+func (r *MCPServerReconciler) emitPermissionProfileUnsupportedEvent(mcpServer *mcpv1beta1.MCPServer) {
+	if mcpServer.Spec.PermissionProfile == nil || r.Recorder == nil {
+		return
+	}
+	if mcpServer.Generation == mcpServer.Status.ObservedGeneration {
+		return
+	}
+	r.Recorder.Eventf(mcpServer, nil, corev1.EventTypeWarning,
+		permissionProfileUnsupportedEventReason, permissionProfileUnsupportedEventAction,
+		"spec.permissionProfile is deprecated and unsupported by the Kubernetes operator; it has no effect")
 }
 
 func (r *MCPServerReconciler) validateGroupRef(ctx context.Context, mcpServer *mcpv1beta1.MCPServer) {
@@ -639,10 +885,7 @@ func (r *MCPServerReconciler) validateCABundleRef(ctx context.Context, mcpServer
 	}
 
 	// Verify the key exists in the ConfigMap
-	key := caBundleRef.ConfigMapRef.Key
-	if key == "" {
-		key = validation.OIDCCABundleDefaultKey
-	}
+	key := caBundleKey(caBundleRef)
 	if _, exists := configMap.Data[key]; !exists {
 		ctxLogger.Error(nil, "CA bundle key not found in ConfigMap", "configMap", cmName, "key", key)
 		setCABundleRefCondition(mcpServer, metav1.ConditionFalse, mcpv1beta1.ConditionReasonCABundleRefInvalid,
@@ -873,6 +1116,9 @@ func (r *MCPServerReconciler) performRollingRestart(ctx context.Context, mcpServ
 		}
 		return fmt.Errorf("failed to get deployment for rolling restart: %w", err)
 	}
+	if err := ownership.RequireControlledBy(deployment, mcpServer); err != nil {
+		return err
+	}
 
 	// Update the deployment's pod template annotation to trigger a rolling restart
 	if deployment.Spec.Template.Annotations == nil {
@@ -972,7 +1218,7 @@ func (r *MCPServerReconciler) ensureRBACResources(ctx context.Context, mcpServer
 	if _, err := rbacClient.EnsureRBACResources(ctx, rbac.EnsureRBACResourcesParams{
 		Name:             proxyRunnerNameForRBAC,
 		Namespace:        mcpServer.Namespace,
-		Rules:            defaultRBACRules,
+		Rules:            proxyRunnerRBACRules(mcpServer.Name, mcpServer.Spec.Transport),
 		Owner:            mcpServer,
 		ImagePullSecrets: imagePullSecrets,
 	}); err != nil {
@@ -1020,13 +1266,12 @@ func (r *MCPServerReconciler) imagePullSecretsForMCPServer(
 }
 
 // logOBOSecretEnvVarError logs an error from OBO secret env var generation
-// without leaking sensitive detail. The OBOHandler error contract only
-// guarantees *obo.ValidationError.Message is safe to surface; the transient
-// bucket (e.g. "secret obo-secret/client-secret not found", JWKS URLs) carries
-// no such guarantee, so anything that is not a ValidationError is logged
-// generically with a pointer to the MCPExternalAuthConfig status, which the
-// MCPExternalAuthConfig reconciler populates with the triaged detail. Shared by
-// the MCPServer and MCPRemoteProxy proxy-env builders.
+// without leaking sensitive detail. Only *obo.ValidationError.Message is
+// guaranteed safe to surface; other errors (e.g. "secret obo-secret/client-secret
+// not found") carry no such guarantee, so anything that is not a
+// ValidationError is logged generically with a pointer to the
+// MCPExternalAuthConfig status, which its reconciler populates with the triaged
+// detail. Shared by the MCPServer and MCPRemoteProxy proxy-env builders.
 func logOBOSecretEnvVarError(ctx context.Context, err error) {
 	logger := log.FromContext(ctx)
 	var validationErr *obo.ValidationError
@@ -1039,6 +1284,40 @@ func logOBOSecretEnvVarError(ctx context.Context, err error) {
 			"see the referenced MCPExternalAuthConfig status for details")
 }
 
+// proxyDeploymentScheduling returns the scheduling constraints for the proxy pod
+// from resourceOverrides.proxyDeployment. Takes ResourceOverrides directly because
+// MCPServer and MCPRemoteProxy share that type, so both get identical behaviour
+// from one implementation.
+//
+// The operator sets no proxy scheduling of its own, so these are authoritative
+// rather than merged. Used by both the deployment builders and their
+// deploymentNeedsUpdate drift checks so construction and comparison cannot
+// diverge.
+func proxyDeploymentScheduling(
+	overrides *mcpv1beta1.ResourceOverrides,
+) (map[string]string, []corev1.Toleration, *corev1.Affinity) {
+	if overrides == nil || overrides.ProxyDeployment == nil {
+		return nil, nil, nil
+	}
+	o := overrides.ProxyDeployment
+	return o.NodeSelector, o.Tolerations, o.Affinity
+}
+
+// proxySchedulingNeedsUpdate reports whether the Deployment's proxy pod scheduling
+// has drifted from what resourceOverrides.proxyDeployment asks for. Shared by both
+// controllers' drift checks; equality.Semantic treats nil and empty as equal so an
+// unset override does not read as perpetual drift.
+func proxySchedulingNeedsUpdate(
+	deployment *appsv1.Deployment,
+	overrides *mcpv1beta1.ResourceOverrides,
+) bool {
+	wantNodeSelector, wantTolerations, wantAffinity := proxyDeploymentScheduling(overrides)
+	podSpec := deployment.Spec.Template.Spec
+	return !equality.Semantic.DeepEqual(podSpec.NodeSelector, wantNodeSelector) ||
+		!equality.Semantic.DeepEqual(podSpec.Tolerations, wantTolerations) ||
+		!equality.Semantic.DeepEqual(podSpec.Affinity, wantAffinity)
+}
+
 // deploymentForMCPServer returns a MCPServer Deployment object
 //
 //nolint:gocyclo
@@ -1046,6 +1325,12 @@ func (r *MCPServerReconciler) deploymentForMCPServer(
 	ctx context.Context, m *mcpv1beta1.MCPServer, runConfigChecksum string,
 ) (*appsv1.Deployment, error) {
 	ls := labelsForMCPServer(m.Name)
+	tlsListener, err := ctrlutil.ResolveTLSListenerEnabled(
+		ctx, r.Client, m.Namespace, m.Spec.ExternalAuthConfigRef, m.Spec.AuthServerRef,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve auth server TLS listener: %w", err)
+	}
 
 	// Prepare container args
 	args := []string{"run"}
@@ -1056,27 +1341,12 @@ func (r *MCPServerReconciler) deploymentForMCPServer(
 
 	// Using ConfigMap mode for all configuration
 	// Pod template patch for secrets and service account
-	builder, err := ctrlutil.NewPodTemplateSpecBuilder(m.Spec.PodTemplateSpec, mcpContainerName)
+	podTemplatePatch, err := mcpServerPodTemplatePatch(m)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build PodTemplateSpec: %w", err)
+		return nil, err
 	}
-	// If service account is not specified, use the default MCP server service account
-	serviceAccount := m.Spec.ServiceAccount
-	if serviceAccount == nil {
-		defaultSA := mcpServerServiceAccountName(m.Name)
-		serviceAccount = &defaultSA
-	}
-	finalPodTemplateSpec := builder.
-		WithServiceAccount(serviceAccount).
-		WithSecrets(m.Spec.Secrets).
-		Build()
-	// Add pod template patch if we have one
-	if finalPodTemplateSpec != nil {
-		podTemplatePatch, err := json.Marshal(finalPodTemplateSpec)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal PodTemplateSpec: %w", err)
-		}
-		args = append(args, fmt.Sprintf("--k8s-pod-patch=%s", string(podTemplatePatch)))
+	if podTemplatePatch != "" {
+		args = append(args, fmt.Sprintf("--k8s-pod-patch=%s", podTemplatePatch))
 	}
 
 	// Add volume mount for ConfigMap
@@ -1098,7 +1368,7 @@ func (r *MCPServerReconciler) deploymentForMCPServer(
 		},
 	})
 
-	// Pod template patch, permission profile, OIDC, authorization, audit, environment variables,
+	// Pod template patch, OIDC, authorization, audit, environment variables,
 	// tools filter, and telemetry configuration are all included in the ConfigMap
 	// so we don't need to add them as individual flags
 
@@ -1137,9 +1407,8 @@ func (r *MCPServerReconciler) deploymentForMCPServer(
 			env = append(env, tokenExchangeEnvVars...)
 		}
 
-		// Add OBO secret environment variables. Dispatched through the
-		// registered OBO handler; inert (no env vars) in builds without one.
-		// Must mirror deploymentNeedsUpdate exactly to avoid reconcile drift.
+		// Add OBO secret environment variables. Must mirror
+		// deploymentNeedsUpdate exactly to avoid reconcile drift.
 		oboEnvVars, err := ctrlutil.AddOBOSecretEnvVars(
 			ctx, r.Client, m.Namespace, m.Spec.ExternalAuthConfigRef,
 		)
@@ -1237,26 +1506,6 @@ func (r *MCPServerReconciler) deploymentForMCPServer(
 		})
 	}
 
-	// Add volume mount for permission profile if using configmap
-	if m.Spec.PermissionProfile != nil && m.Spec.PermissionProfile.Type == mcpv1beta1.PermissionProfileTypeConfigMap {
-		volumeMounts = append(volumeMounts, corev1.VolumeMount{
-			Name:      "permission-profile",
-			MountPath: "/etc/toolhive/profiles",
-			ReadOnly:  true,
-		})
-
-		volumes = append(volumes, corev1.Volume{
-			Name: "permission-profile",
-			VolumeSource: corev1.VolumeSource{
-				ConfigMap: &corev1.ConfigMapVolumeSource{
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: m.Spec.PermissionProfile.Name,
-					},
-				},
-			},
-		})
-	}
-
 	// Add volume mounts for authorization configuration (inline spec.authzConfig).
 	// A referenced MCPAuthzConfig (spec.authzConfigRef) is not mounted: it is
 	// enforced via the authz config embedded in the RunConfig, not a file mount.
@@ -1288,6 +1537,11 @@ func (r *MCPServerReconciler) deploymentForMCPServer(
 			volumeMounts = append(volumeMounts, caMounts...)
 		}
 	}
+
+	// Mount the session storage Redis CA bundle when TLS references one.
+	sessionTLSVolumes, sessionTLSMounts := ctrlutil.SessionRedisTLSVolumesWithDefault(m.Spec.SessionStorage, r.DefaultRedisConfig)
+	volumes = append(volumes, sessionTLSVolumes...)
+	volumeMounts = append(volumeMounts, sessionTLSMounts...)
 
 	// Add embedded auth server volumes and env vars. AuthServerRef takes precedence;
 	// externalAuthConfigRef is used as a fallback (legacy path).
@@ -1333,6 +1587,15 @@ func (r *MCPServerReconciler) deploymentForMCPServer(
 
 	// Add RunConfig checksum annotation to trigger pod rollout when config changes
 	deploymentTemplateAnnotations = checksum.AddRunConfigChecksumToPodTemplate(deploymentTemplateAnnotations, runConfigChecksum)
+	if configName := ctrlutil.EmbeddedAuthServerConfigName(m.Spec.ExternalAuthConfigRef, m.Spec.AuthServerRef); configName != "" {
+		caChecksum, err := ctrlutil.EmbeddedAuthServerConfigMapChecksum(ctx, r.Client, m.Namespace, configName)
+		if err != nil {
+			return nil, fmt.Errorf("failed to calculate auth server CA checksum: %w", err)
+		}
+		if caChecksum != "" {
+			deploymentTemplateAnnotations[ctrlutil.AuthServerConfigMapChecksumAnnotation] = caChecksum
+		}
+	}
 
 	// Stamp the MCPServer generation on the proxy Deployment's pod template so the
 	// downward-API env var below resolves to a value that is frozen at pod creation
@@ -1381,6 +1644,7 @@ func (r *MCPServerReconciler) deploymentForMCPServer(
 	env = ctrlutil.EnsureRequiredEnvVars(ctx, env)
 
 	imagePullSecrets := r.imagePullSecretsForMCPServer(m)
+	proxyNodeSelector, proxyTolerations, proxyAffinity := proxyDeploymentScheduling(m.Spec.ResourceOverrides)
 
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1402,6 +1666,9 @@ func (r *MCPServerReconciler) deploymentForMCPServer(
 				Spec: corev1.PodSpec{
 					ServiceAccountName:            ctrlutil.ProxyRunnerServiceAccountName(m.Name),
 					ImagePullSecrets:              imagePullSecrets,
+					NodeSelector:                  proxyNodeSelector,
+					Tolerations:                   proxyTolerations,
+					Affinity:                      proxyAffinity,
 					TerminationGracePeriodSeconds: int64Ptr(defaultTerminationGracePeriodSeconds),
 					Containers: []corev1.Container{{
 						Image:        getToolhiveRunnerImage(),
@@ -1410,11 +1677,7 @@ func (r *MCPServerReconciler) deploymentForMCPServer(
 						Env:          env,
 						VolumeMounts: volumeMounts,
 						Resources:    resources,
-						Ports: []corev1.ContainerPort{{
-							ContainerPort: m.GetProxyPort(),
-							Name:          "http",
-							Protocol:      corev1.ProtocolTCP,
-						}},
+						Ports:        ctrlutil.ProxyContainerPorts(m.GetProxyPort(), tlsListener),
 						StartupProbe: &corev1.Probe{
 							ProbeHandler: corev1.ProbeHandler{
 								HTTPGet: &corev1.HTTPGetAction{
@@ -1467,7 +1730,9 @@ func (r *MCPServerReconciler) deploymentForMCPServer(
 }
 
 // serviceForMCPServer returns a MCPServer Service object
-func (r *MCPServerReconciler) serviceForMCPServer(ctx context.Context, m *mcpv1beta1.MCPServer) *corev1.Service {
+func (r *MCPServerReconciler) serviceForMCPServer(
+	ctx context.Context, m *mcpv1beta1.MCPServer, tlsListener bool,
+) *corev1.Service {
 	ls := labelsForMCPServer(m.Name)
 
 	// we want to generate a service name that is unique for the proxy service
@@ -1504,12 +1769,7 @@ func (r *MCPServerReconciler) serviceForMCPServer(ctx context.Context, m *mcpv1b
 		Spec: corev1.ServiceSpec{
 			Selector:        ls, // Keep original labels for selector
 			SessionAffinity: sessionAffinity,
-			Ports: []corev1.ServicePort{{
-				Port:       m.GetProxyPort(),
-				TargetPort: intstr.FromInt(int(m.GetProxyPort())),
-				Protocol:   corev1.ProtocolTCP,
-				Name:       "http",
-			}},
+			Ports:           ctrlutil.ProxyServicePorts(m.GetProxyPort(), tlsListener),
 		},
 	}
 
@@ -1647,51 +1907,104 @@ func (r *MCPServerReconciler) updateMCPServerStatus(ctx context.Context, m *mcpv
 	// Set ReadyReplicas to the count of running pods
 	m.Status.ReadyReplicas = int32(running)
 
-	// Update the status based on pod health
+	// Proxy pods alone are not enough: stdio (and other) transports run the
+	// real MCP process in a sibling StatefulSet created by the proxy-runner.
+	// If that STS is gone, clients hit a dead backend while Ready stays true
+	// (#6343). Surface the gap instead of claiming the server is running.
 	if running > 0 {
+		updated, stsErr := r.statusIfWorkloadStatefulSetMissing(ctx, m)
+		if stsErr != nil {
+			return stsErr
+		}
+		if updated {
+			return nil
+		}
+	}
+	applyMCPServerPhaseFromCounts(m, running, pending, failed, failureReason)
+
+	// Update the status
+	return r.Status().Update(ctx, m)
+}
+
+func applyMCPServerPhaseFromCounts(m *mcpv1beta1.MCPServer, running, pending, failed int, failureReason string) {
+	switch {
+	case running > 0:
 		m.Status.Phase = mcpv1beta1.MCPServerPhaseReady
 		m.Status.Message = "MCP server is running"
-	} else if failed > 0 {
+	case failed > 0:
 		m.Status.Phase = mcpv1beta1.MCPServerPhaseFailed
 		if failureReason != "" {
 			m.Status.Message = fmt.Sprintf("MCP server pod failed: %s", failureReason)
 		} else {
 			m.Status.Message = "MCP server pod failed"
 		}
-	} else if pending > 0 {
+	case pending > 0:
 		m.Status.Phase = mcpv1beta1.MCPServerPhasePending
 		m.Status.Message = "MCP server is starting"
-	} else {
+	default:
 		m.Status.Phase = mcpv1beta1.MCPServerPhasePending
 		m.Status.Message = "No healthy pods found"
 	}
-
-	// Set the top-level Ready condition based on the determined phase
 	if m.Status.Phase == mcpv1beta1.MCPServerPhaseReady {
 		setReadyCondition(m, metav1.ConditionTrue, mcpv1beta1.ConditionReasonReady, "MCP server is running")
 	} else {
 		setReadyCondition(m, metav1.ConditionFalse, mcpv1beta1.ConditionReasonNotReady, m.Status.Message)
 	}
-
-	// Update the status
-	return r.Status().Update(ctx, m)
 }
 
-// deleteIfExists fetches a Kubernetes object by name and namespace, and deletes it if it exists.
-// Returns nil if the object was not found or was successfully deleted.
-func (r *MCPServerReconciler) deleteIfExists(ctx context.Context, obj client.Object, name, namespace, kind string) error {
+// statusIfWorkloadStatefulSetMissing sets Pending when the proxy is up but the
+// sibling workload STS is gone (#6343). Returns true if status was written.
+func (r *MCPServerReconciler) statusIfWorkloadStatefulSetMissing(ctx context.Context, m *mcpv1beta1.MCPServer) (bool, error) {
+	missing, err := r.statefulSetMissing(ctx, m)
+	if err != nil {
+		return false, err
+	}
+	if !missing {
+		return false, nil
+	}
+	m.Status.Phase = mcpv1beta1.MCPServerPhasePending
+	m.Status.Message = "MCP server proxy is running; recreating missing workload StatefulSet"
+	setReadyCondition(m, metav1.ConditionFalse, mcpv1beta1.ConditionReasonNotReady, m.Status.Message)
+	return true, r.Status().Update(ctx, m)
+}
+
+// deleteIfExists deletes the object of the given name in m's namespace if it
+// belongs to m: m controls it, or it is a workload StatefulSet or backend
+// Service with no controller and the runner labels for m
+// (isUnownedRunnerObject). Child names derive from the MCPServer name, which
+// the namespace user chooses, so an object of that name that belongs to
+// anything else is left alone. Objects the workload StatefulSet controls, such
+// as the backend Services the runner applies, are left to garbage collection,
+// which removes them with the StatefulSet.
+// Returns nil if the object was not found, was left alone, or was deleted.
+func (r *MCPServerReconciler) deleteIfExists(
+	ctx context.Context, m *mcpv1beta1.MCPServer, obj client.Object, name, kind string,
+) error {
 	ctxLogger := log.FromContext(ctx)
-	err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, obj)
-	if err == nil {
-		if delErr := r.Delete(ctx, obj); delErr != nil && !errors.IsNotFound(delErr) {
-			return fmt.Errorf("failed to delete %s %s: %w", kind, name, delErr)
-		}
-		ctxLogger.V(1).Info("deleted resource", "kind", kind, "name", name, "namespace", namespace)
+	err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: m.Namespace}, obj)
+	if errors.IsNotFound(err) {
 		return nil
 	}
-	if !errors.IsNotFound(err) {
+	if err != nil {
 		return fmt.Errorf("failed to check %s %s: %w", kind, name, err)
 	}
+	if isControlledByWorkloadStatefulSet(obj, m) {
+		ctxLogger.V(1).Info("Leaving resource to garbage collection with the workload StatefulSet",
+			"kind", kind, "name", name, "namespace", m.Namespace)
+		return nil
+	}
+	if !metav1.IsControlledBy(obj, m) && !isUnownedRunnerObject(obj, m) {
+		ctxLogger.Info("Not deleting resource that does not belong to the MCPServer",
+			"kind", kind, "name", name, "namespace", m.Namespace)
+		return nil
+	}
+	// The UID precondition stops a same-named object created after the Get
+	// from being deleted.
+	uid := obj.GetUID()
+	if err := r.Delete(ctx, obj, client.Preconditions{UID: &uid}); err != nil && !errors.IsNotFound(err) {
+		return fmt.Errorf("failed to delete %s %s: %w", kind, name, err)
+	}
+	ctxLogger.V(1).Info("deleted resource", "kind", kind, "name", name, "namespace", m.Namespace)
 	return nil
 }
 
@@ -1706,20 +2019,20 @@ func (r *MCPServerReconciler) finalizeMCPServer(ctx context.Context, m *mcpv1bet
 	}
 
 	// Delete associated StatefulSet
-	if err := r.deleteIfExists(ctx, &appsv1.StatefulSet{}, m.Name, m.Namespace, "StatefulSet"); err != nil {
+	if err := r.deleteIfExists(ctx, m, &appsv1.StatefulSet{}, m.Name, "StatefulSet"); err != nil {
 		return err
 	}
 
 	// Delete associated services
-	if err := r.deleteIfExists(ctx, &corev1.Service{}, fmt.Sprintf("mcp-%s-headless", m.Name), m.Namespace, "Service"); err != nil {
+	if err := r.deleteIfExists(ctx, m, &corev1.Service{}, fmt.Sprintf("mcp-%s-headless", m.Name), "Service"); err != nil {
 		return err
 	}
-	if err := r.deleteIfExists(ctx, &corev1.Service{}, fmt.Sprintf("mcp-%s", m.Name), m.Namespace, "Service"); err != nil {
+	if err := r.deleteIfExists(ctx, m, &corev1.Service{}, fmt.Sprintf("mcp-%s", m.Name), "Service"); err != nil {
 		return err
 	}
 
 	// Delete associated RunConfig ConfigMap
-	return r.deleteIfExists(ctx, &corev1.ConfigMap{}, fmt.Sprintf("%s-runconfig", m.Name), m.Namespace, "ConfigMap")
+	return r.deleteIfExists(ctx, m, &corev1.ConfigMap{}, fmt.Sprintf("%s-runconfig", m.Name), "ConfigMap")
 }
 
 // deploymentNeedsUpdate checks if the deployment needs to be updated
@@ -1732,6 +2045,12 @@ func (r *MCPServerReconciler) deploymentNeedsUpdate(
 	runConfigChecksum string,
 ) bool {
 	if deployment == nil || mcpServer == nil {
+		return true
+	}
+	tlsListener, err := ctrlutil.ResolveTLSListenerEnabled(
+		ctx, r.Client, mcpServer.Namespace, mcpServer.Spec.ExternalAuthConfigRef, mcpServer.Spec.AuthServerRef,
+	)
+	if err != nil {
 		return true
 	}
 	// Check if the container args have changed
@@ -1756,8 +2075,12 @@ func (r *MCPServerReconciler) deploymentNeedsUpdate(
 			return true
 		}
 
-		// Check if the container port has changed
-		if len(container.Ports) > 0 && container.Ports[0].ContainerPort != mcpServer.GetProxyPort() {
+		// Check if the operator-owned ports have changed
+		if ctrlutil.ContainerPortsDrifted(
+			container.Ports,
+			ctrlutil.ProxyContainerPorts(mcpServer.GetProxyPort(), tlsListener),
+			ctrlutil.ProxyContainerPorts(mcpServer.GetProxyPort(), true),
+		) {
 			return true
 		}
 
@@ -1795,12 +2118,10 @@ func (r *MCPServerReconciler) deploymentNeedsUpdate(
 			// Add OBO secret environment variables. Must mirror
 			// deploymentForMCPServer exactly (same call, same position) so a
 			// correctly-configured resource does not look perpetually drifted.
-			// In handler-less builds the dispatcher swallows ErrEnterpriseRequired
-			// to (nil, nil), keeping this path symmetric with the builder. A
-			// genuine handler error returns true here while the builder logs and
-			// continues, so as long as the handler keeps erroring the operator
-			// re-applies an identical (OBO-env-less) Deployment each reconcile; it
-			// stops only once the handler succeeds. This mirrors the token-exchange
+			// An error returns true here while the builder logs and continues,
+			// so as long as it keeps erroring the operator re-applies an
+			// identical (OBO-env-less) Deployment each reconcile; it stops once
+			// the config is fixed. This mirrors the token-exchange
 			// block above; unifying both (requeue on genuine error so neither side
 			// acts) is out of scope for this change.
 			oboEnvVars, err := ctrlutil.AddOBOSecretEnvVars(
@@ -1881,20 +2202,31 @@ func (r *MCPServerReconciler) deploymentNeedsUpdate(
 
 		// Add embedded auth server environment variables. AuthServerRef takes precedence;
 		// externalAuthConfigRef is used as a fallback (legacy path).
+		var wantAuthServerVolumes []corev1.Volume
 		if configName := ctrlutil.EmbeddedAuthServerConfigName(
 			mcpServer.Spec.ExternalAuthConfigRef, mcpServer.Spec.AuthServerRef,
 		); configName != "" {
-			_, _, authServerEnvVars, err := ctrlutil.GenerateAuthServerConfigByName(
+			authServerVolumes, _, authServerEnvVars, err := ctrlutil.GenerateAuthServerConfigByName(
 				ctx, r.Client, mcpServer.Namespace, configName,
 			)
 			if err != nil {
 				return true
 			}
+			wantAuthServerVolumes = authServerVolumes
 			expectedProxyEnv = append(expectedProxyEnv, authServerEnvVars...)
 		}
 		// Add default environment variables that are always injected
 		expectedProxyEnv = ctrlutil.EnsureRequiredEnvVars(ctx, expectedProxyEnv)
 		if !equality.Semantic.DeepEqual(container.Env, expectedProxyEnv) {
+			return true
+		}
+
+		wantSessionTLSVolumes, _ := ctrlutil.SessionRedisTLSVolumesWithDefault(mcpServer.Spec.SessionStorage, r.DefaultRedisConfig)
+		if ctrlutil.SessionRedisTLSVolumeNeedsUpdate(deployment.Spec.Template.Spec.Volumes, wantSessionTLSVolumes) {
+			return true
+		}
+
+		if ctrlutil.AuthServerVolumesNeedUpdate(deployment.Spec.Template.Spec.Volumes, wantAuthServerVolumes) {
 			return true
 		}
 
@@ -1906,13 +2238,13 @@ func (r *MCPServerReconciler) deploymentNeedsUpdate(
 			serviceAccount = &defaultSA
 		}
 
-		builder, err := ctrlutil.NewPodTemplateSpecBuilder(mcpServer.Spec.PodTemplateSpec, mcpContainerName)
+		podTemplateBuilder, err := ctrlutil.NewPodTemplateSpecBuilder(mcpServer.Spec.PodTemplateSpec, mcpContainerName)
 		if err != nil {
 			// If we can't parse the PodTemplateSpec, consider it as needing update
 			return true
 		}
 
-		expectedPodTemplateSpec := builder.
+		expectedPodTemplateSpec := podTemplateBuilder.
 			WithServiceAccount(serviceAccount).
 			WithSecrets(mcpServer.Spec.Secrets).
 			Build()
@@ -1952,6 +2284,11 @@ func (r *MCPServerReconciler) deploymentNeedsUpdate(
 		// nil and empty slices are treated as equal.
 		expectedPullSecrets := r.imagePullSecretsForMCPServer(mcpServer)
 		if !equality.Semantic.DeepEqual(deployment.Spec.Template.Spec.ImagePullSecrets, expectedPullSecrets) {
+			return true
+		}
+
+		// Check if the proxy pod scheduling overrides have changed.
+		if proxySchedulingNeedsUpdate(deployment, mcpServer.Spec.ResourceOverrides) {
 			return true
 		}
 
@@ -1999,6 +2336,17 @@ func (r *MCPServerReconciler) deploymentNeedsUpdate(
 	// Check if pod template annotations have changed (including runconfig checksum)
 	expectedPodTemplateAnnotations := make(map[string]string)
 	expectedPodTemplateAnnotations = checksum.AddRunConfigChecksumToPodTemplate(expectedPodTemplateAnnotations, runConfigChecksum)
+	configName := ctrlutil.EmbeddedAuthServerConfigName(
+		mcpServer.Spec.ExternalAuthConfigRef, mcpServer.Spec.AuthServerRef)
+	if configName != "" {
+		caChecksum, err := ctrlutil.EmbeddedAuthServerConfigMapChecksum(ctx, r.Client, mcpServer.Namespace, configName)
+		if err != nil {
+			return true
+		}
+		if caChecksum != "" {
+			expectedPodTemplateAnnotations[ctrlutil.AuthServerConfigMapChecksumAnnotation] = caChecksum
+		}
+	}
 	// Mirrors deploymentForMCPServer: stamp the MCPServer generation so the
 	// downward-API env var injected into the proxyrunner container resolves
 	// to a frozen-per-pod value (#5360).
@@ -2015,7 +2363,16 @@ func (r *MCPServerReconciler) deploymentNeedsUpdate(
 		)
 	}
 
-	if !maps.Equal(deployment.Spec.Template.Annotations, expectedPodTemplateAnnotations) {
+	// Subset check so kubectl.kubernetes.io/restartedAt (and other
+	// externally-written keys) are not treated as drift and reverted (#6344).
+	if !ctrlutil.MapIsSubset(expectedPodTemplateAnnotations, deployment.Spec.Template.Annotations) {
+		return true
+	}
+
+	const caChecksumKey = ctrlutil.AuthServerConfigMapChecksumAnnotation
+	actualCAChecksum, actualCAChecksumSet := deployment.Spec.Template.Annotations[caChecksumKey]
+	expectedCAChecksum, expectedCAChecksumSet := expectedPodTemplateAnnotations[caChecksumKey]
+	if actualCAChecksumSet != expectedCAChecksumSet || actualCAChecksum != expectedCAChecksum {
 		return true
 	}
 
@@ -2032,9 +2389,15 @@ func (r *MCPServerReconciler) deploymentNeedsUpdate(
 }
 
 // serviceNeedsUpdate checks if the service needs to be updated
-func serviceNeedsUpdate(service *corev1.Service, mcpServer *mcpv1beta1.MCPServer) bool {
-	// Check if the service port has changed
-	if len(service.Spec.Ports) > 0 && service.Spec.Ports[0].Port != mcpServer.GetProxyPort() {
+func serviceNeedsUpdate(
+	service *corev1.Service, mcpServer *mcpv1beta1.MCPServer, tlsListener bool,
+) bool {
+	// Check if the operator-owned ports have changed
+	if ctrlutil.ServicePortsDrifted(
+		service.Spec.Ports,
+		ctrlutil.ProxyServicePorts(mcpServer.GetProxyPort(), tlsListener),
+		ctrlutil.ProxyOwnedPortNames(),
+	) {
 		return true
 	}
 
@@ -2078,6 +2441,35 @@ func serviceNeedsUpdate(service *corev1.Service, mcpServer *mcpv1beta1.MCPServer
 	}
 
 	return false
+}
+
+// mcpServerPodTemplatePatch returns the pod template patch the operator passes
+// to the proxy-runner with --k8s-pod-patch: the MCPServer's podTemplateSpec
+// plus the backend service account and the secret environment variables. It is
+// empty when there is nothing to patch.
+func mcpServerPodTemplatePatch(m *mcpv1beta1.MCPServer) (string, error) {
+	podTemplateBuilder, err := ctrlutil.NewPodTemplateSpecBuilder(m.Spec.PodTemplateSpec, mcpContainerName)
+	if err != nil {
+		return "", fmt.Errorf("failed to build PodTemplateSpec: %w", err)
+	}
+	// If service account is not specified, use the default MCP server service account
+	serviceAccount := m.Spec.ServiceAccount
+	if serviceAccount == nil {
+		defaultSA := mcpServerServiceAccountName(m.Name)
+		serviceAccount = &defaultSA
+	}
+	finalPodTemplateSpec := podTemplateBuilder.
+		WithServiceAccount(serviceAccount).
+		WithSecrets(m.Spec.Secrets).
+		Build()
+	if finalPodTemplateSpec == nil {
+		return "", nil
+	}
+	podTemplatePatch, err := json.Marshal(finalPodTemplateSpec)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal PodTemplateSpec: %w", err)
+	}
+	return string(podTemplatePatch), nil
 }
 
 // resourceRequirementsForMCPServer returns the resource requirements for the MCPServer
@@ -2174,11 +2566,32 @@ func (r *MCPServerReconciler) handleExternalAuthConfig(ctx context.Context, m *m
 	}
 
 	// Mirror the referenced MCPExternalAuthConfig's Valid=False condition onto
-	// the MCPServer so the failure is visible on the consumer CR (e.g. obo-typed
-	// configs surface Valid=False/EnterpriseRequired here without the user
-	// having to inspect the referenced MCPExternalAuthConfig).
+	// the MCPServer so the failure is visible on the consumer CR without the
+	// user having to inspect the referenced MCPExternalAuthConfig.
 	if mirrored, err := mirrorInvalidOnMCPServer(m, externalAuthConfig); mirrored {
 		return err
+	}
+
+	if err := validateMCPServerExternalAuthConsumer(m, externalAuthConfig); err != nil {
+		return err
+	}
+
+	// Resolve upstream CA dependencies before allowing any workload changes.
+	if embeddedCfg := externalAuthConfig.Spec.EmbeddedAuthServer; embeddedCfg != nil {
+		if err := ctrlutil.ValidateEmbeddedAuthServerCABundles(ctx, r.Client, m.Namespace, embeddedCfg); err != nil {
+			// Only a content error is terminal. A failed ConfigMap read may be
+			// transient, and must requeue rather than be recorded as a spec defect.
+			var invalidCABundleErr *ctrlutil.InvalidCABundleError
+			if !stderrors.As(err, &invalidCABundleErr) {
+				return err
+			}
+			meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
+				Type: mcpv1beta1.ConditionTypeExternalAuthConfigValidated, Status: metav1.ConditionFalse,
+				Reason: mcpv1beta1.ConditionReasonInvalidCABundle, Message: ctrlutil.InvalidCABundleMessage(err),
+				ObservedGeneration: m.Generation,
+			})
+			return err
+		}
 	}
 
 	// MCPServer supports only single-upstream embedded auth server configs.
@@ -2200,6 +2613,9 @@ func (r *MCPServerReconciler) handleExternalAuthConfig(ctx context.Context, m *m
 			m.Namespace, m.Name, len(embeddedCfg.UpstreamProviders))
 	}
 
+	setMCPServerExternalAuthConfigValidCondition(
+		m, externalAuthConfig.Name, externalAuthConfig.Status.ConfigHash, externalAuthConfig.Spec.Type)
+
 	// Check if the MCPExternalAuthConfig hash has changed
 	if m.Status.ExternalAuthConfigHash != externalAuthConfig.Status.ConfigHash {
 		ctxLogger.Info("MCPExternalAuthConfig has changed, updating MCPServer",
@@ -2219,6 +2635,91 @@ func (r *MCPServerReconciler) handleExternalAuthConfig(ctx context.Context, m *m
 	}
 
 	return nil
+}
+
+// validateMCPServerExternalAuthConsumer checks that an MCPServer can consume
+// externalAuthConfig: the type must be one MCPServer supports, and obo needs
+// incoming OIDC authentication so there is a user token to exchange. A failure
+// is recorded on the ExternalAuthConfigValidated condition and returned; both
+// are terminal, and the caller records them without requeueing.
+func validateMCPServerExternalAuthConsumer(
+	m *mcpv1beta1.MCPServer,
+	externalAuthConfig *mcpv1beta1.MCPExternalAuthConfig,
+) error {
+	if err := externalauthsupport.Validate(
+		externalauthsupport.ConsumerMCPServer,
+		externalAuthConfig.Spec.Type,
+	); err != nil {
+		meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
+			Type:               mcpv1beta1.ConditionTypeExternalAuthConfigValidated,
+			Status:             metav1.ConditionFalse,
+			Reason:             mcpv1beta1.ConditionReasonUnsupportedAuthType,
+			Message:            err.Error(),
+			ObservedGeneration: m.Generation,
+		})
+		return fmt.Errorf("MCPExternalAuthConfig %s/%s: %w", m.Namespace, externalAuthConfig.Name, err)
+	}
+
+	if err := ctrlutil.ValidateOBOIncomingAuth(externalAuthConfig, m.Spec.OIDCConfigRef != nil); err != nil {
+		meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
+			Type:               mcpv1beta1.ConditionTypeExternalAuthConfigValidated,
+			Status:             metav1.ConditionFalse,
+			Reason:             mcpv1beta1.ConditionReasonInvalidConfig,
+			Message:            err.Error(),
+			ObservedGeneration: m.Generation,
+		})
+		return err
+	}
+
+	return nil
+}
+
+// setMCPServerExternalAuthConfigValidCondition preserves a terminal RunConfig validation failure
+// until its referenced configuration or this resource generation changes.
+//
+// A CA bundle failure (ConditionReasonInvalidCABundle) is deliberately not
+// preserved here: its failing input is ConfigMap content, which neither
+// generation nor configHash tracks, and the check that records it re-runs
+// earlier in handleExternalAuthConfig. Holding it would make the failure permanent.
+// Neither is an InvalidConfig mirrored from the referenced
+// MCPExternalAuthConfig (see isLocalValidationFailure): the source can heal
+// back to an unchanged ConfigHash, and holding it would then be permanent too.
+// The obo incoming-auth rejection (ctrlutil.MsgOBORequiresIncomingAuth) is not
+// held either: it re-runs earlier in handleExternalAuthConfig and returns before the
+// stored hash advances, so a source that reverts from obo to its earlier spec
+// matches the stored hash, and holding it would keep a stale False.
+//
+// The True condition names a type the MCPServer accepts without applying it
+// (see externalAuthValidCondition), so a standalone MCPServer does not read as
+// protected by a config that only a VirtualMCPServer applies.
+func setMCPServerExternalAuthConfigValidCondition(
+	m *mcpv1beta1.MCPServer,
+	configName, configHash string,
+	authType mcpv1beta1.ExternalAuthType,
+) {
+	previousCondition := meta.FindStatusCondition(
+		m.Status.Conditions, mcpv1beta1.ConditionTypeExternalAuthConfigValidated,
+	)
+	if isLocalValidationFailure(previousCondition) &&
+		previousCondition.Reason == mcpv1beta1.ConditionReasonInvalidConfig &&
+		previousCondition.Message != ctrlutil.MsgOBORequiresIncomingAuth &&
+		previousCondition.ObservedGeneration == m.Generation &&
+		m.Status.ExternalAuthConfigHash == configHash {
+		return
+	}
+
+	reason, message := externalAuthValidCondition(
+		externalauthsupport.ConsumerMCPServer,
+		mcpv1beta1.ConditionReasonExternalAuthConfigValid,
+		configName, authType,
+	)
+	meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
+		Type:               mcpv1beta1.ConditionTypeExternalAuthConfigValidated,
+		Status:             metav1.ConditionTrue,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: m.Generation,
+	})
 }
 
 // handleAuthServerRef validates and tracks the hash of the referenced authServerRef config.
@@ -2305,14 +2806,30 @@ func (r *MCPServerReconciler) handleAuthServerRef(ctx context.Context, m *mcpv1b
 			m.Namespace, m.Name, len(embeddedCfg.UpstreamProviders))
 	}
 
-	// AuthServerRef valid
-	meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
-		Type:               mcpv1beta1.ConditionTypeAuthServerRefValidated,
-		Status:             metav1.ConditionTrue,
-		Reason:             mcpv1beta1.ConditionReasonAuthServerRefValid,
-		Message:            fmt.Sprintf("AuthServerRef '%s' is valid", authConfig.Name),
-		ObservedGeneration: m.Generation,
-	})
+	// Resolve upstream CA dependencies before allowing any workload changes.
+	// Mirrors handleExternalAuthConfig: without this the first notice of a bad
+	// bundle is Deployment construction, which reports a generic build failure
+	// and requeues instead of recording a terminal condition here.
+	if embeddedCfg := authConfig.Spec.EmbeddedAuthServer; embeddedCfg != nil {
+		if err := ctrlutil.ValidateEmbeddedAuthServerCABundles(ctx, r.Client, m.Namespace, embeddedCfg); err != nil {
+			// Only a content error is terminal. A failed ConfigMap read may be
+			// transient, and must requeue rather than be recorded as a spec defect.
+			var invalidCABundleErr *ctrlutil.InvalidCABundleError
+			if !stderrors.As(err, &invalidCABundleErr) {
+				return err
+			}
+			meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
+				Type:               mcpv1beta1.ConditionTypeAuthServerRefValidated,
+				Status:             metav1.ConditionFalse,
+				Reason:             mcpv1beta1.ConditionReasonInvalidCABundle,
+				Message:            ctrlutil.InvalidCABundleMessage(err),
+				ObservedGeneration: m.Generation,
+			})
+			return err
+		}
+	}
+
+	setMCPServerAuthServerRefValidCondition(m, authConfig.Name, authConfig.Status.ConfigHash)
 
 	// Check if the config hash has changed
 	if m.Status.AuthServerConfigHash != authConfig.Status.ConfigHash {
@@ -2329,6 +2846,27 @@ func (r *MCPServerReconciler) handleAuthServerRef(ctx context.Context, m *mcpv1b
 	}
 
 	return nil
+}
+
+// setMCPServerAuthServerRefValidCondition preserves a terminal RunConfig validation failure
+// until its referenced configuration or this resource generation changes.
+func setMCPServerAuthServerRefValidCondition(m *mcpv1beta1.MCPServer, configName, configHash string) {
+	previousCondition := meta.FindStatusCondition(m.Status.Conditions, mcpv1beta1.ConditionTypeAuthServerRefValidated)
+	if previousCondition != nil &&
+		previousCondition.Status == metav1.ConditionFalse &&
+		previousCondition.Reason == mcpv1beta1.ConditionReasonAuthServerRefInvalidConfig &&
+		previousCondition.ObservedGeneration == m.Generation &&
+		m.Status.AuthServerConfigHash == configHash {
+		return
+	}
+
+	meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
+		Type:               mcpv1beta1.ConditionTypeAuthServerRefValidated,
+		Status:             metav1.ConditionTrue,
+		Reason:             mcpv1beta1.ConditionReasonAuthServerRefValid,
+		Message:            fmt.Sprintf("AuthServerRef '%s' is valid", configName),
+		ObservedGeneration: m.Generation,
+	})
 }
 
 // handleOIDCConfig validates and tracks the hash of the referenced MCPOIDCConfig.
@@ -2354,13 +2892,11 @@ func (r *MCPServerReconciler) handleOIDCConfig(ctx context.Context, m *mcpv1beta
 		return err
 	}
 
-	// ReferencingWorkloads on the MCPOIDCConfig is maintained solely by the
-	// MCPOIDCConfig controller, which watches MCPServer/VirtualMCPServer/
-	// MCPRemoteProxy and recomputes the full list (additions and removals). The
-	// MCPServer controller must not write the config's status: a full
-	// r.Status().Update here would clobber conditions the config controller
-	// owns, and the previous append-only write never removed stale entries.
-	// See #5511.
+	// The MCPServer controller must not write the MCPOIDCConfig's status: that
+	// status is owned by the MCPOIDCConfig controller, and a full
+	// r.Status().Update here would clobber conditions it owns. The config
+	// controller no longer tracks referencing workloads in its status; deletion
+	// protection recomputes referrers on demand in its finalizer. See #5511.
 
 	// Detect whether the condition is transitioning to True (e.g. recovering from
 	// a transient error). Without this check the status update is skipped when the
@@ -2450,8 +2986,8 @@ func setOIDCConfigRefCondition(m *mcpv1beta1.MCPServer, status metav1.ConditionS
 // handleAuthzConfig validates the referenced MCPAuthzConfig, tracks its hash on
 // the MCPServer status, and sets the AuthzConfigRefValidated condition. When the
 // ref is cleared it removes both the hash and the condition so a stale "valid"
-// signal does not linger. ReferencingWorkloads on the MCPAuthzConfig is owned by
-// the MCPAuthzConfig controller (#5511); this controller never writes it.
+// signal does not linger. The MCPAuthzConfig's status is owned by the
+// MCPAuthzConfig controller (#5511); this controller never writes it.
 //
 // Revocation semantics (fail-stale, not fail-open): if a previously-valid ref
 // later becomes invalid or missing, this returns an error and Reconcile stops
@@ -2699,11 +3235,32 @@ func (r *MCPServerReconciler) validateSessionStorageForReplicas(ctx context.Cont
 }
 
 // buildRedisPasswordEnvVar returns the THV_SESSION_REDIS_PASSWORD env var when
-// sessionStorage.provider == "redis" and passwordRef is set; returns nil otherwise.
-func (*MCPServerReconciler) buildRedisPasswordEnvVar(m *mcpv1beta1.MCPServer) []corev1.EnvVar {
-	if m.Spec.SessionStorage == nil ||
-		m.Spec.SessionStorage.Provider != mcpv1beta1.SessionStorageProviderRedis ||
-		m.Spec.SessionStorage.PasswordRef == nil {
+// sessionStorage.provider == "redis" and passwordRef is set, or when
+// spec.sessionStorage is unset and the injected global default references a
+// password Secret; returns nil otherwise.
+func (r *MCPServerReconciler) buildRedisPasswordEnvVar(m *mcpv1beta1.MCPServer) []corev1.EnvVar {
+	if m.Spec.SessionStorage != nil {
+		if m.Spec.SessionStorage.Provider == mcpv1beta1.SessionStorageProviderRedis &&
+			m.Spec.SessionStorage.PasswordRef != nil {
+			return []corev1.EnvVar{{
+				Name: session.RedisPasswordEnvVar,
+				ValueFrom: &corev1.EnvVarSource{
+					SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{
+							Name: m.Spec.SessionStorage.PasswordRef.Name,
+						},
+						Key: m.Spec.SessionStorage.PasswordRef.Key,
+					},
+				},
+			}}
+		}
+		// spec.sessionStorage was set explicitly — never fall through to the
+		// global default regardless of provider.
+		return nil
+	}
+
+	def := r.DefaultRedisConfig
+	if def == nil || def.SecretName == "" {
 		return nil
 	}
 	return []corev1.EnvVar{{
@@ -2711,9 +3268,9 @@ func (*MCPServerReconciler) buildRedisPasswordEnvVar(m *mcpv1beta1.MCPServer) []
 		ValueFrom: &corev1.EnvVarSource{
 			SecretKeyRef: &corev1.SecretKeySelector{
 				LocalObjectReference: corev1.LocalObjectReference{
-					Name: m.Spec.SessionStorage.PasswordRef.Name,
+					Name: def.SecretName,
 				},
-				Key: m.Spec.SessionStorage.PasswordRef.Key,
+				Key: def.SecretKey,
 			},
 		},
 	}}
@@ -2871,6 +3428,11 @@ func (r *MCPServerReconciler) mapToolConfigToServers(
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *MCPServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(), &mcpv1beta1.MCPServer{},
+		EmbeddedAuthConfigIndex, indexMCPServerEmbeddedAuthConfig); err != nil {
+		return fmt.Errorf("index MCPServer embedded auth references: %w", err)
+	}
 	// Create a handler that maps MCPExternalAuthConfig changes to MCPServer reconciliation requests
 	externalAuthConfigHandler := handler.EnqueueRequestsFromMapFunc(
 		func(ctx context.Context, obj client.Object) []reconcile.Request {
@@ -2948,11 +3510,22 @@ func (r *MCPServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&mcpv1beta1.MCPServer{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
+		Owns(&appsv1.StatefulSet{}).
+		Watches(
+			&appsv1.StatefulSet{},
+			handler.EnqueueRequestsFromMapFunc(r.mapStatefulSetToMCPServer),
+			builder.WithPredicates(predicate.NewPredicateFuncs(isToolhiveStatefulSet)),
+		).
 		Watches(&mcpv1beta1.MCPExternalAuthConfig{}, externalAuthConfigHandler).
 		Watches(&mcpv1beta1.MCPOIDCConfig{}, oidcConfigHandler).
 		Watches(&mcpv1beta1.MCPAuthzConfig{}, authzConfigHandler).
 		Watches(&mcpv1beta1.MCPTelemetryConfig{}, telemetryConfigHandler).
 		Watches(&mcpv1alpha1.MCPWebhookConfig{}, webhookConfigHandler).
 		Watches(&mcpv1beta1.MCPToolConfig{}, toolConfigHandler).
+		Watches(
+			&corev1.ConfigMap{},
+			handler.EnqueueRequestsFromMapFunc(r.mapAuthServerConfigMapToMCPServer),
+			builder.WithPredicates(configMapDataChangedPredicate()),
+		).
 		Complete(r)
 }

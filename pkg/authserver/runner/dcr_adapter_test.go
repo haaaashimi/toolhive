@@ -4,8 +4,13 @@
 package runner
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,7 +18,9 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/auth/dcr"
 	"github.com/stacklok/toolhive/pkg/authserver"
+	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
+	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 // Tests in this file pin the embedded-authserver-side adapter that bridges
@@ -23,33 +30,130 @@ import (
 // so the dcr package no longer imports authserver types, and the tests
 // follow.
 
-func TestNeedsDCR(t *testing.T) {
+// TestBuildUpstreamConfigs_DCRRegistersTheRedirectURIItSends pins that, for
+// DCR upstreams that leave the redirect URI empty, the URI registered at each
+// upstream is the one its provider then sends, {issuer}/oauth/callback. If the
+// registration and the provider picked different defaults, the upstream would
+// refuse every authorization with redirect_uri_mismatch.
+func TestBuildUpstreamConfigs_DCRRegistersTheRedirectURIItSends(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name     string
-		rc       *authserver.OAuth2UpstreamRunConfig
-		expected bool
-	}{
-		{name: "nil", rc: nil, expected: false},
-		{name: "empty client_id and dcr_config", rc: &authserver.OAuth2UpstreamRunConfig{
-			DCRConfig: &authserver.DCRUpstreamConfig{},
-		}, expected: true},
-		{name: "client_id without dcr", rc: &authserver.OAuth2UpstreamRunConfig{
-			ClientID: "x",
-		}, expected: false},
-		{name: "client_id wins over dcr_config (defensive AND semantic)", rc: &authserver.OAuth2UpstreamRunConfig{
-			ClientID:  "x",
-			DCRConfig: &authserver.DCRUpstreamConfig{},
-		}, expected: false},
-		{name: "both empty", rc: &authserver.OAuth2UpstreamRunConfig{}, expected: false},
+	const issuer = "http://127.0.0.1:8080"
+	names := []string{"corp", "saas", "wiki"}
+	registered := make([]*recordingDCRUpstream, len(names))
+	runConfigs := make([]authserver.UpstreamRunConfig, len(names))
+	for i, name := range names {
+		registered[i] = newRecordingDCRUpstream(t)
+		runConfigs[i] = authserver.UpstreamRunConfig{
+			Name: name,
+			Type: authserver.UpstreamProviderTypeOAuth2,
+			OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+				Scopes: []string{"openid"},
+				DCRConfig: &authserver.DCRUpstreamConfig{
+					DiscoveryURL: registered[i].URL + "/.well-known/oauth-authorization-server",
+				},
+			},
+		}
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			assert.Equal(t, tc.expected, needsDCR(tc.rc))
+	configs, _, err := buildUpstreamConfigs(context.Background(), runConfigs, issuer, newMemoryDCRStore(t), false)
+	require.NoError(t, err)
+	require.Len(t, configs, len(names))
+
+	const want = issuer + "/oauth/callback"
+	for i, name := range names {
+		assert.Equal(t, [][]string{{want}}, registered[i].redirectURIs(), "upstream %q registered", name)
+		require.NotNil(t, configs[i].OAuth2Config)
+		assert.Equal(t, want, configs[i].OAuth2Config.RedirectURI, "upstream %q sends", name)
+	}
+}
+
+// TestNewEmbeddedAuthServer_CallbackConfigCheckedBeforeDCR pins that a
+// redirect URI the callback cannot serve, a per-upstream route followed by a
+// slash, fails as a *authserver.CallbackConfigError before Dynamic Client
+// Registration registers anything at the upstream.
+func TestNewEmbeddedAuthServer_CallbackConfigCheckedBeforeDCR(t *testing.T) {
+	t.Parallel()
+
+	const issuer = "https://thv.example.com"
+	registered := newRecordingDCRUpstream(t)
+	cfg := minimalRunnerConsentConfig(issuer)
+	cfg.Upstreams = append(cfg.Upstreams, authserver.UpstreamRunConfig{
+		Name: "saas",
+		Type: authserver.UpstreamProviderTypeOAuth2,
+		OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+			Scopes:      []string{"openid"},
+			RedirectURI: issuer + "/oauth/callback/saas/",
+			DCRConfig: &authserver.DCRUpstreamConfig{
+				DiscoveryURL: registered.URL + "/.well-known/oauth-authorization-server",
+			},
+		},
+	})
+	stor := storage.NewMemoryStorage()
+	t.Cleanup(func() { _ = stor.Close() })
+
+	_, err := NewEmbeddedAuthServerWithStorage(t.Context(), cfg, stor)
+	var callbackErr *authserver.CallbackConfigError
+	require.ErrorAs(t, err, &callbackErr)
+	assert.Equal(t, "saas", callbackErr.Upstream)
+	assert.Empty(t, registered.redirectURIs(), "nothing is registered at the upstream")
+}
+
+// recordingDCRUpstream is an OAuth 2.0 authorization server that accepts
+// dynamic client registration and records the redirect_uris of each request.
+type recordingDCRUpstream struct {
+	*httptest.Server
+	mu   sync.Mutex
+	uris [][]string
+}
+
+func newRecordingDCRUpstream(t *testing.T) *recordingDCRUpstream {
+	t.Helper()
+	u := &recordingDCRUpstream{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(oauthproto.AuthorizationServerMetadata{
+			Issuer:                            u.URL,
+			AuthorizationEndpoint:             u.URL + "/authorize",
+			TokenEndpoint:                     u.URL + "/token",
+			RegistrationEndpoint:              u.URL + "/register",
+			TokenEndpointAuthMethodsSupported: []string{oauthproto.TokenEndpointAuthMethodClientSecretBasic},
+			CodeChallengeMethodsSupported:     []string{"S256"},
+			ScopesSupported:                   []string{"openid"},
 		})
-	}
+	})
+	mux.HandleFunc("/register", func(w http.ResponseWriter, r *http.Request) {
+		var req oauthproto.DynamicClientRegistrationRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		u.mu.Lock()
+		u.uris = append(u.uris, req.RedirectURIs)
+		u.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(oauthproto.DynamicClientRegistrationResponse{
+			ClientID: "client", ClientSecret: "secret", TokenEndpointAuthMethod: req.TokenEndpointAuthMethod,
+		})
+	})
+	u.Server = httptest.NewServer(mux)
+	t.Cleanup(u.Close)
+	return u
+}
+
+func (u *recordingDCRUpstream) redirectURIs() [][]string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.uris
+}
+
+func TestNewDCRRequest_NoDCR(t *testing.T) {
+	t.Parallel()
+
+	request, err := newDCRRequest(&authserver.UpstreamRunConfig{
+		Type:         authserver.UpstreamProviderTypeOAuth2,
+		OAuth2Config: &authserver.OAuth2UpstreamRunConfig{ClientID: "pre-provisioned"},
+	}, "https://thv.example.com")
+	require.NoError(t, err)
+	assert.Nil(t, request)
 }
 
 func TestConsumeResolution_RespectsExplicitEndpoints(t *testing.T) {
@@ -85,29 +189,41 @@ func TestConsumeResolution_FillsMissingEndpoints(t *testing.T) {
 	assert.Equal(t, "https://discovered/token", rc.TokenEndpoint)
 }
 
-// TestConsumeResolution_ClearsDCRConfig pins the contract that
-// consumeResolution clears DCRConfig on the returned run-config copy
-// after writing the resolved ClientID. Without this,
-// OAuth2UpstreamRunConfig.Validate (run by buildPureOAuth2Config
-// downstream) trips its ClientID-xor-DCRConfig rule on the resolved copy
-// and rejects the upstream at boot.
-func TestConsumeResolution_ClearsDCRConfig(t *testing.T) {
+// TestConsumeResolution_ClearsDCRFields pins the contract that
+// consumeResolution clears DCRConfig and TokenEndpointAuthMethod on the
+// returned run-config copy after writing the resolved ClientID. Without
+// this, OAuth2UpstreamRunConfig.Validate (run by buildPureOAuth2Config
+// downstream) rejects the resolved copy at boot: a set DCRConfig trips its
+// ClientID-xor-DCRConfig rule, and a configured confidential method with no
+// DCRConfig and no secret source reads as a client without a secret. The
+// resolution's method reaches the built config through
+// applyResolutionToOAuth2Config instead.
+func TestConsumeResolution_ClearsDCRFields(t *testing.T) {
 	t.Parallel()
 
 	rc := authserver.OAuth2UpstreamRunConfig{
+		AuthorizationEndpoint:   "https://idp.example.com/authorize",
+		TokenEndpoint:           "https://idp.example.com/token",
+		RedirectURI:             "https://as.example.com/oauth/callback",
+		TokenEndpointAuthMethod: "client_secret_post",
 		DCRConfig: &authserver.DCRUpstreamConfig{
 			RegistrationEndpoint: "https://idp.example.com/register",
 		},
 	}
 	res := &dcr.Resolution{
-		ClientID: "dcr-issued-client",
+		ClientID:                "dcr-issued-client",
+		TokenEndpointAuthMethod: "client_secret_post",
 	}
 
-	rc = consumeResolution(rc, res)
+	resolved := consumeResolution(rc, res)
 
-	assert.Equal(t, "dcr-issued-client", rc.ClientID)
-	assert.Nil(t, rc.DCRConfig,
+	assert.Equal(t, "dcr-issued-client", resolved.ClientID)
+	assert.Nil(t, resolved.DCRConfig,
 		"consumeResolution must clear DCRConfig so the resolved copy satisfies the ClientID-xor-DCRConfig invariant")
+	assert.Empty(t, resolved.TokenEndpointAuthMethod,
+		"consumeResolution must clear the method; the resolution carries it to the built config")
+	require.NoError(t, resolved.Validate(), "the resolved copy must pass the validation buildPureOAuth2Config runs")
+	assert.Equal(t, "client_secret_post", rc.TokenEndpointAuthMethod, "the caller's copy must be unchanged")
 }
 
 // TestConsumeResolution_DoesNotOverwritePreProvisionedClientID verifies
@@ -177,7 +293,7 @@ func TestApplyResolutionToOAuth2Config(t *testing.T) {
 		ClientSecret:            "dcr-issued-secret",
 		TokenEndpointAuthMethod: "client_secret_basic",
 	}
-	out := applyResolutionToOAuth2Config(cfg, res)
+	out := applyResolutionToOAuth2Config(cfg, &dcr.Request{}, res)
 	assert.Equal(t, "dcr-issued-secret", out.ClientSecret)
 	// The negotiated auth method must be carried through so newBaseOAuth2Provider
 	// presents credentials the way the upstream registered the client (issue #5865).
@@ -186,8 +302,98 @@ func TestApplyResolutionToOAuth2Config(t *testing.T) {
 	assert.Equal(t, "", cfg.TokenEndpointAuthMethod, "caller's cfg must not be mutated")
 
 	// nil resolution is a no-op rather than a crash.
-	unchanged := applyResolutionToOAuth2Config(cfg, nil)
+	unchanged := applyResolutionToOAuth2Config(cfg, nil, nil)
 	assert.Equal(t, cfg, unchanged)
+}
+
+// TestApplyResolutionToOAuth2Config_TokenEndpointServerSupplied pins that a
+// token endpoint left to discovery keeps the operator-configured dial policy
+// only when it shares an authority with the request's DiscoveryURL or
+// RegistrationEndpoint, the test dcr.verifyViaTokenEndpoint applies. A token
+// endpoint the operator configured is never marked.
+func TestApplyResolutionToOAuth2Config_TokenEndpointServerSupplied(t *testing.T) {
+	t.Parallel()
+
+	const discoveryURL = "http://127.0.0.1:18001/.well-known/oauth-authorization-server"
+	tests := map[string]struct {
+		req          *dcr.Request
+		endpoint     string
+		wantSupplied bool
+	}{
+		"discovered on another loopback authority": {
+			req:      &dcr.Request{DiscoveryURL: discoveryURL},
+			endpoint: "http://127.0.0.1:18002/token", wantSupplied: true,
+		},
+		"discovered on the discovery authority": {
+			req:      &dcr.Request{DiscoveryURL: discoveryURL},
+			endpoint: "http://127.0.0.1:18001/token",
+		},
+		"discovered on the registration endpoint authority": {
+			req:      &dcr.Request{RegistrationEndpoint: "https://idp.example.com/register"},
+			endpoint: "https://idp.example.com/token",
+		},
+		"discovered on another public authority": {
+			req:      &dcr.Request{DiscoveryURL: "https://idp.example.com/.well-known/oauth-authorization-server"},
+			endpoint: "https://tokens.example.com/token", wantSupplied: true,
+		},
+		"configured by the operator": {
+			req:      &dcr.Request{DiscoveryURL: discoveryURL, TokenEndpoint: "http://127.0.0.1:18002/token"},
+			endpoint: "http://127.0.0.1:18002/token",
+		},
+		"nil request": {
+			endpoint: "http://127.0.0.1:18001/token", wantSupplied: true,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := upstream.OAuth2Config{TokenEndpoint: tc.endpoint}
+			out := applyResolutionToOAuth2Config(cfg, tc.req, &dcr.Resolution{ClientID: "c", TokenEndpoint: tc.endpoint})
+			assert.Equal(t, tc.wantSupplied, out.TokenEndpointServerSupplied)
+			assert.False(t, cfg.TokenEndpointServerSupplied, "caller's cfg must not be mutated")
+		})
+	}
+}
+
+// TestDCRResolution_PreservesOmitScopeOnRefresh pins that a DCR-registered
+// upstream still honours OmitScopeOnRefresh. The flag is configured on the
+// run-config, and a DCR upstream reaches upstream.OAuth2Config through the
+// same pair of calls as any other: consumeResolution rewrites the run-config
+// and applyResolutionToOAuth2Config rewrites the built config. Both only
+// overwrite client credentials and endpoints, so the flag must survive. A
+// refactor that rebuilds either config from the resolution alone would drop
+// it and silently reintroduce the scope parameter on refresh.
+func TestDCRResolution_PreservesOmitScopeOnRefresh(t *testing.T) {
+	t.Parallel()
+
+	rc := authserver.OAuth2UpstreamRunConfig{
+		RedirectURI:        "https://auth.example.com/callback",
+		Scopes:             []string{"api", "refresh_token"},
+		OmitScopeOnRefresh: true,
+		DCRConfig: &authserver.DCRUpstreamConfig{
+			RegistrationEndpoint: "https://idp.example.com/register",
+		},
+	}
+	res := &dcr.Resolution{
+		ClientID:              "dcr-issued-client",
+		ClientSecret:          "dcr-issued-secret",
+		AuthorizationEndpoint: "https://idp.example.com/authorize",
+		TokenEndpoint:         "https://idp.example.com/token",
+	}
+
+	resolved := consumeResolution(rc, res)
+	require.True(t, resolved.OmitScopeOnRefresh)
+
+	cfg, err := buildPureOAuth2Config(&authserver.UpstreamRunConfig{
+		Type:         authserver.UpstreamProviderTypeOAuth2,
+		OAuth2Config: &resolved,
+	}, false)
+	require.NoError(t, err)
+
+	out := applyResolutionToOAuth2Config(*cfg, &dcr.Request{}, res)
+	assert.True(t, out.OmitScopeOnRefresh)
+	assert.Equal(t, "dcr-issued-secret", out.ClientSecret,
+		"sanity: the resolution was applied")
 }
 
 // TestConsumeResolution_AloneLeavesClientSecretEmpty is a tripwire
@@ -234,7 +440,13 @@ func TestConsumeResolution_AloneLeavesClientSecretEmpty(t *testing.T) {
 			"applyResolutionToOAuth2Config's responsibility (see dcr_adapter.go)")
 }
 
-// TestNewDCRRequest covers the OAuth2UpstreamRunConfig → dcr.Request
+func oauth2RunConfig(rc *authserver.OAuth2UpstreamRunConfig) *authserver.UpstreamRunConfig {
+	if rc == nil {
+		return nil
+	}
+	return &authserver.UpstreamRunConfig{Type: authserver.UpstreamProviderTypeOAuth2, OAuth2Config: rc}
+}
+
 // translation, including the file-based InitialAccessToken resolution that
 // previously lived inside the resolver.
 func TestNewDCRRequest(t *testing.T) {
@@ -253,6 +465,11 @@ func TestNewDCRRequest(t *testing.T) {
 		wantDiscoveryURL       string
 		wantRegistration       string
 		wantAllowPrivateIPs    bool
+		wantCAFilePath         string
+		wantRotationKey        string
+		wantRegistrationProbe  dcr.RegistrationProbe
+		wantAuthMethod         string
+		wantClientName         string
 	}{
 		{
 			name: "discovery_url branch resolves file-based initial access token",
@@ -292,11 +509,81 @@ func TestNewDCRRequest(t *testing.T) {
 					RegistrationEndpoint: "https://idp.example.com/register",
 				},
 				AllowPrivateIPs: true,
+				CAFilePath:      "/var/run/toolhive/upstream-ca/ca.crt",
 			},
 			localIssuer:         "https://thv.example.com",
 			wantIssuer:          "https://thv.example.com",
 			wantRegistration:    "https://idp.example.com/register",
 			wantAllowPrivateIPs: true,
+			wantCAFilePath:      "/var/run/toolhive/upstream-ca/ca.crt",
+		},
+		{
+			// Pins the RotationKey copy onto dcr.Request: without it a
+			// rotation configured on the run-config would silently keep
+			// addressing the pre-rotation cache row.
+			name: "rotation_key propagates from run-config",
+			rc: &authserver.OAuth2UpstreamRunConfig{
+				Scopes: []string{"openid"},
+				DCRConfig: &authserver.DCRUpstreamConfig{
+					RegistrationEndpoint: "https://idp.example.com/register",
+					RotationKey:          "2026-10",
+				},
+			},
+			localIssuer:      "https://thv.example.com",
+			wantIssuer:       "https://thv.example.com",
+			wantRegistration: "https://idp.example.com/register",
+			wantRotationKey:  "2026-10",
+		},
+		{
+			// Pins the ClientName copy onto dcr.Request: without it a
+			// client_name configured on the run-config would silently keep
+			// registering as the hardcoded "ToolHive MCP Client".
+			name: "client_name propagates from run-config",
+			rc: &authserver.OAuth2UpstreamRunConfig{
+				Scopes: []string{"openid"},
+				DCRConfig: &authserver.DCRUpstreamConfig{
+					RegistrationEndpoint: "https://idp.example.com/register",
+					ClientName:           "Acme MCP Client",
+				},
+			},
+			localIssuer:      "https://thv.example.com",
+			wantIssuer:       "https://thv.example.com",
+			wantRegistration: "https://idp.example.com/register",
+			wantClientName:   "Acme MCP Client",
+		},
+		{
+			// Pins the RegistrationProbe copy onto dcr.Request: without it an
+			// upstream configured for the authorization-endpoint probe would
+			// silently be probed at its token endpoint.
+			name: "registration_probe propagates from run-config",
+			rc: &authserver.OAuth2UpstreamRunConfig{
+				Scopes: []string{"openid"},
+				DCRConfig: &authserver.DCRUpstreamConfig{
+					RegistrationEndpoint: "https://idp.example.com/register",
+					RegistrationProbe:    "authorizationEndpoint",
+				},
+			},
+			localIssuer:           "https://thv.example.com",
+			wantIssuer:            "https://thv.example.com",
+			wantRegistration:      "https://idp.example.com/register",
+			wantRegistrationProbe: dcr.ProbeAuthorizationEndpoint,
+		},
+		{
+			// Pins the TokenEndpointAuthMethod copy onto dcr.Request: without
+			// it the client would register with the method the resolver
+			// prefers, which is the one the operator configured away from.
+			name: "token_endpoint_auth_method propagates from run-config",
+			rc: &authserver.OAuth2UpstreamRunConfig{
+				Scopes:                  []string{"openid"},
+				TokenEndpointAuthMethod: "client_secret_post",
+				DCRConfig: &authserver.DCRUpstreamConfig{
+					RegistrationEndpoint: "https://idp.example.com/register",
+				},
+			},
+			localIssuer:      "https://thv.example.com",
+			wantIssuer:       "https://thv.example.com",
+			wantRegistration: "https://idp.example.com/register",
+			wantAuthMethod:   "client_secret_post",
 		},
 		{
 			name:        "nil run-config rejected",
@@ -304,17 +591,11 @@ func TestNewDCRRequest(t *testing.T) {
 			localIssuer: "https://thv.example.com",
 			wantErrSub:  "run-config is required",
 		},
-		{
-			name:        "missing dcr_config rejected",
-			rc:          &authserver.OAuth2UpstreamRunConfig{},
-			localIssuer: "https://thv.example.com",
-			wantErrSub:  "no dcr_config",
-		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			req, err := newDCRRequest(tc.rc, tc.localIssuer)
+			req, err := newDCRRequest(oauth2RunConfig(tc.rc), tc.localIssuer)
 			if tc.wantErrSub != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tc.wantErrSub)
@@ -327,6 +608,14 @@ func TestNewDCRRequest(t *testing.T) {
 			assert.Equal(t, tc.wantDiscoveryURL, req.DiscoveryURL)
 			assert.Equal(t, tc.wantRegistration, req.RegistrationEndpoint)
 			assert.Equal(t, tc.wantAllowPrivateIPs, req.AllowPrivateIPs)
+			// Every request the auth server builds opts in to the forward
+			// proxy: its endpoints are operator-configured.
+			assert.True(t, req.ProxyFromEnvironment)
+			assert.Equal(t, tc.wantCAFilePath, req.CAFilePath)
+			assert.Equal(t, tc.wantRotationKey, req.RotationKey)
+			assert.Equal(t, tc.wantRegistrationProbe, req.RegistrationProbe)
+			assert.Equal(t, tc.wantAuthMethod, req.TokenEndpointAuthMethod)
+			assert.Equal(t, tc.wantClientName, req.ClientName)
 		})
 	}
 }
@@ -351,9 +640,88 @@ func TestNewDCRRequest_EnvVarInitialAccessToken(t *testing.T) {
 		},
 	}
 
-	req, err := newDCRRequest(rc, "https://thv.example.com")
+	req, err := newDCRRequest(oauth2RunConfig(rc), "https://thv.example.com")
 	require.NoError(t, err)
 	require.NotNil(t, req)
 	assert.Equal(t, "iat-from-env", req.InitialAccessToken,
 		"env-var InitialAccessToken must flow through newDCRRequest → resolveSecret")
+}
+
+// TestNewDCRRequest_OIDCUsesIssuerDiscovery pins that an OIDC upstream without
+// a DiscoveryURL reads the issuer's discovery document, also when it sets a
+// RegistrationEndpoint: the resolver takes the authorization and token
+// endpoints from that document and registers at the configured endpoint.
+func TestNewDCRRequest_OIDCUsesIssuerDiscovery(t *testing.T) {
+	t.Parallel()
+
+	const issuerDiscovery = "https://idp.example.com/.well-known/openid-configuration"
+	tests := []struct {
+		name             string
+		dcrConfig        *authserver.DCRUpstreamConfig
+		wantDiscoveryURL string
+		wantRegistration string
+	}{
+		{
+			name:             "no discovery url or registration endpoint",
+			dcrConfig:        &authserver.DCRUpstreamConfig{},
+			wantDiscoveryURL: issuerDiscovery,
+		},
+		{
+			name:             "registration endpoint keeps issuer discovery",
+			dcrConfig:        &authserver.DCRUpstreamConfig{RegistrationEndpoint: "https://idp.example.com/dcr"},
+			wantDiscoveryURL: issuerDiscovery,
+			wantRegistration: "https://idp.example.com/dcr",
+		},
+		{
+			name: "configured discovery url wins over the issuer's",
+			dcrConfig: &authserver.DCRUpstreamConfig{
+				DiscoveryURL: "https://idp.example.com/custom/.well-known/openid-configuration",
+			},
+			wantDiscoveryURL: "https://idp.example.com/custom/.well-known/openid-configuration",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rc := &authserver.UpstreamRunConfig{
+				Type: authserver.UpstreamProviderTypeOIDC,
+				OIDCConfig: &authserver.OIDCUpstreamRunConfig{
+					IssuerURL: "https://idp.example.com/",
+					DCRConfig: tc.dcrConfig,
+				},
+			}
+			request, err := newDCRRequest(rc, "https://thv.example.com")
+			require.NoError(t, err)
+			require.NotNil(t, request)
+			assert.Equal(t, tc.wantDiscoveryURL, request.DiscoveryURL)
+			assert.Equal(t, tc.wantRegistration, request.RegistrationEndpoint)
+			assert.Empty(t, request.AuthorizationEndpoint)
+			assert.Empty(t, request.TokenEndpoint)
+		})
+	}
+}
+
+func TestConsumeOIDCResolution(t *testing.T) {
+	t.Parallel()
+
+	cfg := consumeOIDCResolution(authserver.OIDCUpstreamRunConfig{
+		DCRConfig: &authserver.DCRUpstreamConfig{},
+	}, &dcr.Resolution{
+		ClientID:     "client",
+		ClientSecret: "secret",
+		RedirectURI:  "https://thv.example.com/oauth/callback",
+	})
+	assert.Equal(t, "client", cfg.ClientID)
+	assert.Equal(t, "https://thv.example.com/oauth/callback", cfg.RedirectURI)
+	assert.Nil(t, cfg.DCRConfig)
+
+	applied := applyResolutionToOIDCConfig(upstream.OIDCConfig{}, &dcr.Resolution{
+		ClientSecret:            "secret",
+		TokenEndpointAuthMethod: "client_secret_basic",
+	})
+	assert.Equal(t, "secret", applied.ClientSecret)
+	assert.Equal(t, "client_secret_basic", applied.TokenEndpointAuthMethod)
+
+	untouched := upstream.OIDCConfig{CommonOAuthConfig: upstream.CommonOAuthConfig{ClientSecret: "static"}}
+	assert.Equal(t, untouched, applyResolutionToOIDCConfig(untouched, nil))
 }

@@ -12,7 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
-	tcredis "github.com/stacklok/toolhive-core/redis"
+	sessiontypes "github.com/stacklok/toolhive/pkg/transport/session/types"
 )
 
 const (
@@ -22,20 +22,8 @@ const (
 	cleanupOperationTimeout = 30 * time.Second
 )
 
-// Session interface defines the contract for all session types
-type Session interface {
-	ID() string
-	Type() SessionType
-	CreatedAt() time.Time
-	UpdatedAt() time.Time
-
-	// Data and metadata methods
-	GetData() interface{}
-	SetData(data interface{})
-	GetMetadata() map[string]string
-	GetMetadataValue(key string) (string, bool)
-	SetMetadata(key, value string)
-}
+// Session is sessiontypes.Session.
+type Session = sessiontypes.Session
 
 // Manager holds sessions with TTL cleanup.
 type Manager struct {
@@ -87,24 +75,6 @@ func NewManager(ttl time.Duration, factory interface{}) *Manager {
 	return m
 }
 
-// NewTypedManager creates a session manager for a specific session type.
-func NewTypedManager(ttl time.Duration, sessionType SessionType) *Manager {
-	factory := func(id string) Session {
-		switch sessionType {
-		case SessionTypeSSE:
-			return NewSSESession(id)
-		case SessionTypeMCP:
-			return NewProxySession(id)
-		case SessionTypeStreamable:
-			return NewTypedProxySession(id, sessionType)
-		default:
-			return NewTypedProxySession(id, sessionType)
-		}
-	}
-
-	return NewManager(ttl, factory)
-}
-
 // NewManagerWithStorage creates a session manager with a custom storage backend.
 func NewManagerWithStorage(ttl time.Duration, factory Factory, storage Storage) *Manager {
 	m := &Manager{
@@ -115,29 +85,6 @@ func NewManagerWithStorage(ttl time.Duration, factory Factory, storage Storage) 
 	}
 	go m.cleanupRoutine()
 	return m
-}
-
-// NewManagerWithRedis creates a session manager backed by Redis.
-// ctx is used for the initial Ping during construction and should carry any
-// deadline appropriate for the connection attempt (e.g. a startup timeout).
-// cfg supplies the Redis connection configuration (delegated to the shared
-// toolhive-core redis package); keyPrefix namespaces the keys and must end
-// with ':'. ttl is applied as both the manager's cleanup interval and the
-// Redis key TTL. Returns an error if the Redis client cannot be constructed
-// (e.g. invalid config or TLS error). Callers that do not require Redis
-// should use NewManager or NewTypedManager instead.
-func NewManagerWithRedis(
-	ctx context.Context,
-	ttl time.Duration,
-	factory Factory,
-	cfg tcredis.Config,
-	keyPrefix string,
-) (*Manager, error) {
-	storage, err := NewRedisStorage(ctx, cfg, keyPrefix, ttl)
-	if err != nil {
-		return nil, fmt.Errorf("creating redis storage: %w", err)
-	}
-	return NewManagerWithStorage(ttl, factory, storage), nil
 }
 
 func (m *Manager) cleanupRoutine() {
@@ -176,17 +123,7 @@ func (m *Manager) AddWithID(id string) error {
 	if err := validateSessionID(id); err != nil {
 		return err
 	}
-	// Check if session already exists
-	ctx, cancel := context.WithTimeout(context.Background(), defaultOperationTimeout)
-	defer cancel()
-
-	if _, err := m.storage.Load(ctx, id); err == nil {
-		return fmt.Errorf("session ID %q already exists", id)
-	}
-
-	// Create and store new session
-	session := m.factory(id)
-	return m.storage.Store(ctx, session)
+	return m.AddSession(m.factory(id))
 }
 
 // AddSession adds an existing session to the manager.
@@ -199,15 +136,9 @@ func (m *Manager) AddSession(session Session) error {
 		return err
 	}
 
-	// Check if session already exists
 	ctx, cancel := context.WithTimeout(context.Background(), defaultOperationTimeout)
 	defer cancel()
-
-	if _, err := m.storage.Load(ctx, session.ID()); err == nil {
-		return fmt.Errorf("session ID %q already exists", session.ID())
-	}
-
-	return m.storage.Store(ctx, session)
+	return m.storage.Create(ctx, session)
 }
 
 // Get retrieves a session by ID. Returns (session, true) if found.
@@ -221,6 +152,16 @@ func (m *Manager) Get(id string) (Session, bool) {
 		return nil, false
 	}
 	return sess, true
+}
+
+// LoadIfOwner returns the session only if its current ownership binding matches expectedOwner.
+func (m *Manager) LoadIfOwner(id, expectedOwner string) (Session, error) {
+	if err := validateSessionID(id); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultOperationTimeout)
+	defer cancel()
+	return m.storage.LoadIfOwner(ctx, id, expectedOwner)
 }
 
 // GetWithError retrieves a session by ID and returns the underlying storage
@@ -249,6 +190,26 @@ func (m *Manager) UpsertSession(session Session) error {
 	return m.storage.Store(ctx, session)
 }
 
+// UpsertSessionIfOwner replaces a session only if the current record still has expectedOwner.
+func (m *Manager) UpsertSessionIfOwner(session Session, expectedOwner string) error {
+	if session == nil {
+		return fmt.Errorf("session cannot be nil")
+	}
+	if err := validateSessionID(session.ID()); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultOperationTimeout)
+	defer cancel()
+	updated, err := m.storage.StoreIfOwner(ctx, session, expectedOwner)
+	if err != nil {
+		return err
+	}
+	if !updated {
+		return ErrSessionNotFound
+	}
+	return nil
+}
+
 // Delete removes a session by ID.
 // Returns an error if the ID is invalid or the deletion fails.
 func (m *Manager) Delete(id string) error {
@@ -258,6 +219,23 @@ func (m *Manager) Delete(id string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultOperationTimeout)
 	defer cancel()
 	return m.storage.Delete(ctx, id)
+}
+
+// DeleteIfOwner removes a session only if the current record still has expectedOwner.
+func (m *Manager) DeleteIfOwner(id, expectedOwner string) error {
+	if err := validateSessionID(id); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultOperationTimeout)
+	defer cancel()
+	deleted, err := m.storage.DeleteIfOwner(ctx, id, expectedOwner)
+	if err != nil {
+		return err
+	}
+	if !deleted {
+		return ErrSessionNotFound
+	}
+	return nil
 }
 
 // Stop stops the cleanup worker and closes the storage backend.
@@ -284,11 +262,4 @@ func (m *Manager) Count() int {
 		return localStorage.Count()
 	}
 	return 0
-}
-
-func (m *Manager) cleanupExpiredOnce() error {
-	cutoff := time.Now().Add(-m.ttl)
-	ctx, cancel := context.WithTimeout(context.Background(), cleanupOperationTimeout)
-	defer cancel()
-	return m.storage.DeleteExpired(ctx, cutoff)
 }

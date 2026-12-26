@@ -7,14 +7,21 @@ package container
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 )
+
+// ErrNoRuntimeLinked means no runtime package is imported.
+var ErrNoRuntimeLinked = errors.New("no container runtime is linked in: import " +
+	"github.com/stacklok/toolhive/pkg/container/builtin or a runtime package such as " +
+	"github.com/stacklok/toolhive/pkg/container/docker")
 
 // Factory creates container runtimes with pluggable runtime support
 type Factory struct {
@@ -24,7 +31,7 @@ type Factory struct {
 
 // NewFactory creates a new container factory seeded from the DefaultRegistry.
 // Runtimes register themselves via init() in their respective packages;
-// the container/runtimes.go collector file ensures all built-in runtimes are imported.
+// pkg/container/builtin imports the built-in ones.
 func NewFactory() *Factory {
 	return NewFactoryFromRegistry(runtime.DefaultRegistry)
 }
@@ -116,6 +123,10 @@ func (f *Factory) CreateWithRuntimeName(ctx context.Context, runtimeName string)
 	var runtimeInfo *runtime.Info
 	var selectedRuntimeName string
 
+	if len(f.ListRuntimes()) == 0 {
+		return nil, ErrNoRuntimeLinked
+	}
+
 	if runtimeName != "" {
 		// Use specified runtime
 		info, exists := f.GetRuntime(runtimeName)
@@ -159,6 +170,13 @@ func NewMonitor(rt runtime.Runtime, containerName string) runtime.Monitor {
 	return runtime.NewMonitor(rt, containerName)
 }
 
+// NewMonitorWithBaseName creates a container monitor that targets containerName
+// directly and verifies expectedBaseName on runtimes supporting exact container
+// identity operations.
+func NewMonitorWithBaseName(rt runtime.Runtime, containerName, expectedBaseName string) runtime.Monitor {
+	return runtime.NewMonitorWithBaseName(rt, containerName, expectedBaseName)
+}
+
 // CheckRuntimeAvailable checks if any container runtime is available
 // and returns a user-friendly error message if none are found
 func CheckRuntimeAvailable() error {
@@ -167,16 +185,27 @@ func CheckRuntimeAvailable() error {
 
 	if len(available) == 0 {
 		registered := runtime.RegisteredRuntimesByPriority()
+		if len(registered) == 0 {
+			return ErrNoRuntimeLinked
+		}
 		names := make([]string, 0, len(registered))
 		for _, r := range registered {
 			names = append(names, r.Name)
 		}
-		return fmt.Errorf("no container runtime available. ToolHive requires a Docker-compatible container runtime "+
-			"(Docker, Podman, or Colima) or Kubernetes to run MCP servers. Registered runtimes: [%s]",
-			strings.Join(names, ", "))
+		return formatNoRuntimeAvailableError(goruntime.GOOS, names)
 	}
 
 	return nil
+}
+
+func formatNoRuntimeAvailableError(goos string, registeredNames []string) error {
+	appleHint := ""
+	if goos == "darwin" {
+		appleHint = ", Apple container (run `container system start` on macOS Apple Silicon),"
+	}
+	return fmt.Errorf("no container runtime available. ToolHive requires a Docker-compatible container runtime "+
+		"(Docker, Podman, or Colima)%s or Kubernetes to run MCP servers. Registered runtimes: [%s]",
+		appleHint, strings.Join(registeredNames, ", "))
 }
 
 // autoDetectRuntime returns the first available runtime based on auto-detection.

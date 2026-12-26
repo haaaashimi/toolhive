@@ -18,49 +18,19 @@ import (
 
 	v1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/ratelimit/contract"
 	"github.com/stacklok/toolhive/pkg/ratelimit/internal/bucket"
 )
 
-// Limiter checks rate limits for an MCP server.
-type Limiter interface {
-	// Allow checks whether a request is permitted.
-	// toolName is the MCP tool being called (empty for non-tool requests).
-	// userID is the authenticated user (empty for unauthenticated requests).
-	Allow(ctx context.Context, toolName, userID string) (*Decision, error)
-}
+// Limiter is an alias of contract.Limiter.
+type Limiter = contract.Limiter
 
-// Decision holds the result of a rate limit check.
-type Decision struct {
-	// Allowed is true when the request may proceed.
-	Allowed bool
+// Decision is an alias of contract.Decision.
+type Decision = contract.Decision
 
-	// RetryAfter is populated when Allowed is false.
-	// It indicates the minimum wait before the next request may succeed.
-	RetryAfter time.Duration
-}
-
-// Allow checks whether identity may call toolName through limiter.
+// Allow checks whether identity may call toolName through limiter; see contract.Allow.
 func Allow(ctx context.Context, limiter Limiter, identity *auth.Identity, toolName string) error {
-	if limiter == nil {
-		return nil
-	}
-
-	// When no identity is present (unauthenticated), userID stays empty and
-	// per-user buckets are skipped — only shared limits apply. CEL validation
-	// ensures perUser rate limits require auth to be enabled.
-	var userID string
-	if identity != nil {
-		userID = identity.Subject
-	}
-
-	decision, err := limiter.Allow(ctx, toolName, userID)
-	if err != nil {
-		return err
-	}
-	if !decision.Allowed {
-		return &RateLimitedError{RetryAfter: decision.RetryAfter}
-	}
-	return nil
+	return contract.Allow(ctx, limiter, identity, toolName)
 }
 
 // NewLimiter constructs a Limiter from CRD configuration.
@@ -97,6 +67,11 @@ func newLimiter(
 			return nil, fmt.Errorf("shared bucket: %w", err)
 		}
 		l.serverBucket = b
+		// Events get a bucket of their own with the same limits, so polling
+		// at a server-set pace cannot spend the budget sized for tool calls.
+		if l.eventServerBucket, err = newBucket(namespace, name, "shared:events", crd.Shared); err != nil {
+			return nil, fmt.Errorf("shared events bucket: %w", err)
+		}
 	}
 
 	if crd.PerUser != nil {
@@ -142,32 +117,80 @@ type bucketSpec struct {
 	refillPeriod time.Duration
 }
 
-// limitCheck keeps a bucket paired with its metric dimensions.
+// limitCheck keeps a bucket paired with its observability dimensions.
 type limitCheck struct {
 	bucket        *bucket.TokenBucket
 	scope         string
 	operationType string
+
+	// toolName is set only for tool-scoped checks. Cardinality is bounded by the
+	// configured per-tool buckets, so it is safe as a metric attribute; server-scoped
+	// checks leave it empty and the attribute is omitted rather than emitted blank.
+	toolName string
+}
+
+func (c limitCheck) rejectionIdentifier() string {
+	return c.scope + "_" + c.operationType
 }
 
 // limiter is the concrete implementation of Limiter.
 type limiter struct {
 	client       redis.Cmdable
 	telemetry    *rateLimitTelemetry
-	serverBucket *bucket.TokenBucket            // nil when no shared server limit
-	toolBuckets  map[string]*bucket.TokenBucket // tool name -> shared bucket
-	perUserSpec  *bucketSpec                    // nil when no server-level per-user limit
-	perUserTools map[string]bucketSpec          // tool name -> per-user bucket spec; nil when none
+	serverBucket *bucket.TokenBucket // nil when no shared server limit
+	// eventServerBucket is the shared limit for event keys; nil with serverBucket.
+	eventServerBucket *bucket.TokenBucket
+	toolBuckets       map[string]*bucket.TokenBucket // tool name -> shared bucket
+	perUserSpec       *bucketSpec                    // nil when no server-level per-user limit
+	perUserTools      map[string]bucketSpec          // tool name -> per-user bucket spec; nil when none
+}
+
+var _ contract.FailOpenObserver = (*limiter)(nil)
+
+// RecordFailOpen records that enforcement let a request through after a limiter error.
+func (l *limiter) RecordFailOpen(ctx context.Context) {
+	l.telemetry.recordFailOpen(ctx)
+	recordRateLimitSpanOutcome(ctx, rateLimitDecisionAllowed, rateLimitRejectedByNone, true)
+}
+
+// hasToolBucket reports whether toolName has a configured shared or per-user bucket.
+func (l *limiter) hasToolBucket(toolName string) bool {
+	if toolName == "" {
+		return false
+	}
+	if _, ok := l.toolBuckets[toolName]; ok {
+		return true
+	}
+	_, ok := l.perUserTools[toolName]
+	return ok
 }
 
 // Allow atomically checks all applicable rate limit buckets for the request.
 // Tokens are only consumed if ALL buckets have sufficient capacity, preventing
 // a rejected per-tool or per-user call from draining other budgets.
-func (l *limiter) Allow(ctx context.Context, toolName, userID string) (*Decision, error) {
+//
+// key is decoded with contract.ToolNameFromKey, so only a tool key can match a
+// per-tool rule. An event key leaves toolName empty and spends only the
+// events' own shared and per-user buckets, whatever the event is called.
+func (l *limiter) Allow(ctx context.Context, key, userID string) (*Decision, error) {
+	toolName, _ := contract.ToolNameFromKey(key)
+	serverBucket, userPrefix := l.serverLimits(key)
+
+	// Attribution for the caller and tool goes on the span, not the metric: userID is
+	// unbounded, so it would multiply the decisions counter by the size of the user base.
+	// toolName is client-supplied, so only a name with a configured bucket is recorded;
+	// otherwise arbitrary client input would reach every span.
+	spanToolName := ""
+	if l.hasToolBucket(toolName) {
+		spanToolName = toolName
+	}
+	recordRateLimitSpanAttribution(ctx, spanToolName, userID)
+
 	// Collect applicable buckets in priority order.
 	var checks []limitCheck
-	if l.serverBucket != nil {
+	if serverBucket != nil {
 		checks = append(checks, limitCheck{
-			bucket:        l.serverBucket,
+			bucket:        serverBucket,
 			scope:         rateLimitScopeShared,
 			operationType: rateLimitOperationServer,
 		})
@@ -178,6 +201,7 @@ func (l *limiter) Allow(ctx context.Context, toolName, userID string) (*Decision
 				bucket:        tb,
 				scope:         rateLimitScopeShared,
 				operationType: rateLimitOperationTool,
+				toolName:      toolName,
 			})
 		}
 	}
@@ -189,14 +213,15 @@ func (l *limiter) Allow(ctx context.Context, toolName, userID string) (*Decision
 	// Key prefixes deviate from RFC THV-0057 to prevent cross-type collisions:
 	// RFC uses "user:{userId}:tool:{toolName}" for both scopes, but a userID
 	// containing ":tool:" would collide with the per-tool key. Instead we use
-	// distinct prefixes: "user:" for server-level, "user-tool:" for tool-level.
+	// distinct prefixes: "user:" for server-level, "user-tool:" for tool-level,
+	// and "user-event:" for the server-level per-user limit of events.
 	if userID != "" {
 		if l.perUserSpec != nil {
 			s := l.perUserSpec
 			checks = append(checks, limitCheck{
 				bucket: bucket.New(
 					s.namespace, s.serverName,
-					"user:"+userID,
+					userPrefix+userID,
 					s.maxTokens, s.refillPeriod,
 				),
 				scope:         rateLimitScopePerUser,
@@ -215,12 +240,14 @@ func (l *limiter) Allow(ctx context.Context, toolName, userID string) (*Decision
 					),
 					scope:         rateLimitScopePerUser,
 					operationType: rateLimitOperationTool,
+					toolName:      toolName,
 				})
 			}
 		}
 	}
 
 	if len(checks) == 0 {
+		recordRateLimitSpanOutcome(ctx, rateLimitDecisionAllowed, rateLimitRejectedByNone, false)
 		return &Decision{Allowed: true}, nil
 	}
 
@@ -238,6 +265,7 @@ func (l *limiter) Allow(ctx context.Context, toolName, userID string) (*Decision
 	}
 	if rejectedIdx >= 0 {
 		l.telemetry.recordRejected(ctx, checks[rejectedIdx])
+		recordRateLimitSpanOutcome(ctx, rateLimitDecisionRejected, checks[rejectedIdx].rejectionIdentifier(), false)
 		return &Decision{
 			Allowed:    false,
 			RetryAfter: buckets[rejectedIdx].RetryAfter(),
@@ -245,6 +273,7 @@ func (l *limiter) Allow(ctx context.Context, toolName, userID string) (*Decision
 	}
 
 	l.telemetry.recordAllowed(ctx, checks)
+	recordRateLimitSpanOutcome(ctx, rateLimitDecisionAllowed, rateLimitRejectedByNone, false)
 	return &Decision{Allowed: true}, nil
 }
 
@@ -289,4 +318,22 @@ func newBucketSpec(namespace, serverName string, b *v1beta1.RateLimitBucket) (bu
 		maxTokens:    maxTokens,
 		refillPeriod: refillPeriod,
 	}, nil
+}
+
+// allowEvent checks whether identity may receive the MCP event type eventName
+// through limiter. Events are keyed with contract.EventKey, so they spend the
+// events' own shared and per-user buckets but never a per-tool bucket, even
+// one configured for a tool with the same name.
+func allowEvent(ctx context.Context, limiter Limiter, identity *auth.Identity, eventName string) error {
+	return contract.AllowKey(ctx, limiter, identity, contract.EventKey(eventName))
+}
+
+// serverLimits returns the server-level shared bucket and per-user key prefix
+// for key. Event keys have buckets of their own, with the same limits (see
+// newLimiter).
+func (l *limiter) serverLimits(key string) (*bucket.TokenBucket, string) {
+	if contract.IsEventKey(key) {
+		return l.eventServerBucket, "user-event:"
+	}
+	return l.serverBucket, "user:"
 }

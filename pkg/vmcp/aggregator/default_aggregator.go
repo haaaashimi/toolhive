@@ -5,8 +5,11 @@ package aggregator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 
@@ -17,6 +20,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
 )
 
@@ -27,25 +31,85 @@ type defaultAggregator struct {
 	conflictResolver ConflictResolver
 	toolConfigMap    map[string]*config.WorkloadToolConfig // Maps backend ID to tool config
 	excludeAllTools  bool                                  // Global flag to exclude all tools
-	tracer           trace.Tracer
+	// denyUnlisted advertises no tools from a backend absent from toolConfigMap
+	// (config.DefaultToolVisibilityDeny). False — the default — preserves the
+	// advertise-everything behavior predating the setting.
+	denyUnlisted bool
+	// promptNaming controls how advertised prompt names are formed (see
+	// resolvePromptConflicts). Derived from the aggregation config at
+	// construction.
+	promptNaming promptNaming
+	tracer       trace.Tracer
+	// signInName is non-nil when sign-in tools are enabled (WithSignInTools).
+	signInName func(backendID string) string
+	// strategy is the conflict strategy named in the aggregation config, empty
+	// when none is configured.
+	strategy vmcp.ConflictResolutionStrategy
+}
+
+// Option configures optional behavior of the default aggregator.
+type Option func(*defaultAggregator)
+
+// WithSignInTools makes the aggregator advertise a sign-in tool for each
+// backend that is pending upstream authorization, and record the sign-in tool
+// name of every aggregated backend in AggregatedCapabilities.SignInNames. It is
+// meant for embedders; vMCP does not enable it itself. Without it, a pending
+// backend contributes nothing to the view.
+//
+// name returns the sign-in tool name for a backend ID. A nil name selects the
+// default: the aggregator's own prefix format applied to "sign_in" under the
+// prefix strategy (for example github_sign_in), and "<backend ID>_sign_in"
+// under the priority and manual strategies. An embedder that prefixes backend
+// tools itself passes a function so its sign-in names stay consistent with
+// that prefix.
+//
+// Every recorded sign-in name is reserved: a backend tool with the same
+// advertised name is not listed or routed. AggregateCapabilities reserves the
+// name of every backend in the current view, including one whose discovery
+// failed in this round, so a stale client calling that name cannot reach
+// another operation. A backend the health monitor filters out is not in the
+// view, so its name is not reserved while it is unhealthy. An embedder that
+// drives QueryAllCapabilities, ResolveConflicts and MergeCapabilities itself
+// reserves only the backends that answered, because ResolveConflicts sees
+// nothing else.
+//
+// When several backends map to the same name, none of them gets a sign-in tool
+// or a SignInNames entry for it, but the name stays reserved. A name that is
+// not 1-128 characters of letters, digits, underscore, dot and hyphen is
+// skipped: its backend gets no sign-in tool and nothing is reserved.
+func WithSignInTools(name func(backendID string) string) Option {
+	return func(a *defaultAggregator) {
+		signInName := name
+		if signInName == nil {
+			signInName = a.defaultSignInName
+		}
+		a.signInName = signInName
+	}
 }
 
 // NewDefaultAggregator creates a new default aggregator implementation.
 // conflictResolver handles tool name conflicts across backends.
-// aggregationConfig specifies aggregation settings including tool filtering/overrides and excludeAllTools.
+// aggregationConfig specifies aggregation settings including tool filtering/overrides,
+// excludeAllTools, and defaultToolVisibility.
 // tracerProvider is used to create a tracer for distributed tracing (pass nil for no tracing).
+// opts enable optional behavior such as WithSignInTools.
 func NewDefaultAggregator(
 	backendClient vmcp.BackendClient,
 	conflictResolver ConflictResolver,
 	aggregationConfig *config.AggregationConfig,
 	tracerProvider trace.TracerProvider,
+	opts ...Option,
 ) Aggregator {
 	// Build tool config map for quick lookup by backend ID
 	toolConfigMap := make(map[string]*config.WorkloadToolConfig)
 	var excludeAllTools bool
+	var denyUnlisted bool
 
 	if aggregationConfig != nil {
 		excludeAllTools = aggregationConfig.ExcludeAllTools
+		// Only the explicit "deny" opts in; "" (unset) and "allow" both advertise,
+		// so a config written before this setting existed is unaffected.
+		denyUnlisted = aggregationConfig.DefaultToolVisibility == config.DefaultToolVisibilityDeny
 		for _, wlConfig := range aggregationConfig.Tools {
 			if wlConfig != nil {
 				toolConfigMap[wlConfig.Workload] = wlConfig
@@ -61,13 +125,22 @@ func NewDefaultAggregator(
 		tracer = noop.NewTracerProvider().Tracer("github.com/stacklok/toolhive/pkg/vmcp/aggregator")
 	}
 
-	return &defaultAggregator{
+	agg := &defaultAggregator{
 		backendClient:    backendClient,
 		conflictResolver: conflictResolver,
 		toolConfigMap:    toolConfigMap,
 		excludeAllTools:  excludeAllTools,
+		denyUnlisted:     denyUnlisted,
+		promptNaming:     promptNamingFromConfig(aggregationConfig),
 		tracer:           tracer,
 	}
+	if aggregationConfig != nil {
+		agg.strategy = aggregationConfig.ConflictResolution
+	}
+	for _, opt := range opts {
+		opt(agg)
+	}
+	return agg
 }
 
 // QueryCapabilities queries a single backend for its MCP capabilities.
@@ -95,6 +168,13 @@ func (a *defaultAggregator) QueryCapabilities(ctx context.Context, backend vmcp.
 	// Query capabilities using the backend client
 	capabilities, err := a.backendClient.ListCapabilities(ctx, target)
 	if err != nil {
+		var dar *authtypes.DelegatedAuthRequiredError
+		if errors.As(vmcp.DelegatedCredentialFailure(err), &dar) && dar != nil {
+			slog.Debug("backend pending upstream authorization",
+				"backend", backend.ID, "provider", dar.Provider)
+			span.SetAttributes(attribute.Bool("backend.pending", true))
+			return &BackendCapabilities{BackendID: backend.ID, Pending: dar}, nil
+		}
 		return nil, fmt.Errorf("%w: %s: %w", ErrBackendQueryFailed, backend.ID, err)
 	}
 
@@ -107,12 +187,14 @@ func (a *defaultAggregator) QueryCapabilities(ctx context.Context, backend vmcp.
 
 	// Convert to BackendCapabilities
 	result := &BackendCapabilities{
-		BackendID:        backend.ID,
-		Tools:            processedTools,
-		Resources:        capabilities.Resources,
-		Prompts:          capabilities.Prompts,
-		SupportsLogging:  capabilities.SupportsLogging,
-		SupportsSampling: capabilities.SupportsSampling,
+		BackendID:         backend.ID,
+		Tools:             processedTools,
+		Resources:         capabilities.Resources,
+		ResourceTemplates: capabilities.ResourceTemplates,
+		Prompts:           capabilities.Prompts,
+		SupportsLogging:   capabilities.SupportsLogging,
+		SupportsSampling:  capabilities.SupportsSampling,
+		UnavailableLists:  capabilities.UnavailableLists,
 	}
 
 	span.SetAttributes(
@@ -182,15 +264,65 @@ func (a *defaultAggregator) QueryAllCapabilities(
 	}
 
 	if len(capabilities) == 0 {
-		return nil, fmt.Errorf("no backends returned capabilities")
+		return nil, ErrNoBackendCapabilities
 	}
 
+	pending := len(pendingBackends(capabilities))
+	successful := len(capabilities) - pending
 	span.SetAttributes(
-		attribute.Int("successful.backends", len(capabilities)),
+		attribute.Int("successful.backends", successful),
+		attribute.Int("pending.backends", pending),
 	)
 
-	slog.Info("successfully queried backends", "successful", len(capabilities), "total", len(backends))
+	a.warnUnmatchedToolConfigs(backends)
+
+	slog.Info("successfully queried backends",
+		"successful", successful, "pending", pending, "total", len(backends))
 	return capabilities, nil
+}
+
+// warnUnmatchedToolConfigs logs a Tools entry naming a workload that no backend
+// in the group provides — almost always a typo in tools[].workload.
+//
+// Under DefaultToolVisibilityAllow a typo is nearly harmless: the entry matches
+// nothing, so no filter is applied and the real backend keeps advertising. Under
+// DefaultToolVisibilityDeny it inverts — the real backend has no matching entry, so
+// it contributes NOTHING, and the only symptom is a short tools/list. The warning
+// is what makes that debuggable, so it is loudest for deny.
+func (a *defaultAggregator) warnUnmatchedToolConfigs(backends []vmcp.Backend) {
+	for _, workload := range a.unmatchedToolConfigWorkloads(backends) {
+		if a.denyUnlisted {
+			slog.Warn("aggregation.tools entry matches no backend in the group; "+
+				"under defaultToolVisibility=deny any backend it was meant to name contributes no tools",
+				"workload", workload)
+			continue
+		}
+		slog.Warn("aggregation.tools entry matches no backend in the group; its filter/overrides are not applied",
+			"workload", workload)
+	}
+}
+
+// unmatchedToolConfigWorkloads returns, sorted, the Tools entries naming a
+// workload that no backend in the group provides. Split from the logging so the
+// selection is testable without swapping the global logger.
+func (a *defaultAggregator) unmatchedToolConfigWorkloads(backends []vmcp.Backend) []string {
+	if len(a.toolConfigMap) == 0 {
+		return nil
+	}
+
+	present := make(map[string]struct{}, len(backends))
+	for _, b := range backends {
+		present[b.ID] = struct{}{}
+	}
+
+	var unmatched []string
+	for workload := range a.toolConfigMap {
+		if _, ok := present[workload]; !ok {
+			unmatched = append(unmatched, workload)
+		}
+	}
+	sort.Strings(unmatched)
+	return unmatched
 }
 
 // ResolveConflicts applies conflict resolution strategy to handle
@@ -198,6 +330,17 @@ func (a *defaultAggregator) QueryAllCapabilities(
 func (a *defaultAggregator) ResolveConflicts(
 	ctx context.Context,
 	capabilities map[string]*BackendCapabilities,
+) (*ResolvedCapabilities, error) {
+	return a.resolveConflicts(ctx, capabilities, slices.Sorted(maps.Keys(capabilities)))
+}
+
+// resolveConflicts is ResolveConflicts with the IDs of every backend in the
+// view, answered or not, whose sign-in names it reserves when sign-in tools
+// are on. A backend in capabilities is always included.
+func (a *defaultAggregator) resolveConflicts(
+	ctx context.Context,
+	capabilities map[string]*BackendCapabilities,
+	configuredIDs []string,
 ) (_ *ResolvedCapabilities, retErr error) {
 	ctx, span := a.tracer.Start(ctx, "aggregator.ResolveConflicts",
 		trace.WithAttributes(
@@ -230,11 +373,12 @@ func (a *defaultAggregator) ResolveConflicts(
 			return nil, fmt.Errorf("conflict resolution failed: %w", err)
 		}
 	} else {
-		// Fallback: no conflict resolution (first wins, log warnings)
+		// Fallback: no conflict resolution (first wins in sorted backend
+		// order, so the winner is deterministic; log warnings)
 		slog.Warn("no conflict resolver configured, using fallback (first wins)")
 		resolvedTools = make(map[string]*ResolvedTool)
-		for backendID, tools := range toolsByBackend {
-			for _, tool := range tools {
+		for _, backendID := range slices.Sorted(maps.Keys(toolsByBackend)) {
+			for _, tool := range toolsByBackend[backendID] {
 				if existing, exists := resolvedTools[tool.Name]; exists {
 					slog.Warn("tool name conflict, keeping first",
 						"tool", tool.Name, "existing_backend", existing.BackendID, "conflicting_backend", backendID)
@@ -243,6 +387,7 @@ func (a *defaultAggregator) ResolveConflicts(
 				resolvedTools[tool.Name] = &ResolvedTool{
 					ResolvedName: tool.Name,
 					OriginalName: tool.Name,
+					Title:        tool.Title,
 					Description:  tool.Description,
 					InputSchema:  tool.InputSchema,
 					OutputSchema: tool.OutputSchema,
@@ -255,16 +400,26 @@ func (a *defaultAggregator) ResolveConflicts(
 
 	// Build resolved capabilities
 	resolved := &ResolvedCapabilities{
-		Tools:     resolvedTools,
-		Resources: []vmcp.Resource{},
-		Prompts:   []vmcp.Prompt{},
+		Tools: resolvedTools,
+	}
+	resolved.Pending = pendingBackends(capabilities)
+	if a.signInName != nil {
+		if resolved.Tools == nil {
+			resolved.Tools = make(map[string]*ResolvedTool)
+		}
+		resolved.SignInNames = a.addSignInTools(ctx, resolved.Tools, capabilities, configuredIDs)
 	}
 
-	// Collect resources and prompts (no conflict resolution for these yet)
-	for _, caps := range capabilities {
-		resolved.Resources = append(resolved.Resources, caps.Resources...)
-		resolved.Prompts = append(resolved.Prompts, caps.Prompts...)
+	// Resolve conflicts for resources, resource templates, and prompts.
+	// Backends are iterated in sorted-ID order so that collision outcomes are
+	// deterministic across runs (map iteration order is not). See
+	// capability_conflicts.go for the per-type policies.
+	backendIDs := slices.Sorted(maps.Keys(capabilities))
+	resolved.Resources = resolveResourceConflicts(backendIDs, capabilities)
+	resolved.ResourceTemplates = resolveResourceTemplateConflicts(backendIDs, capabilities)
+	resolved.Prompts = resolvePromptConflicts(a.promptNaming, backendIDs, capabilities)
 
+	for _, caps := range capabilities {
 		// Aggregate logging/sampling support (OR logic - enabled if any backend supports)
 		resolved.SupportsLogging = resolved.SupportsLogging || caps.SupportsLogging
 		resolved.SupportsSampling = resolved.SupportsSampling || caps.SupportsSampling
@@ -308,9 +463,10 @@ func (a *defaultAggregator) MergeCapabilities(
 
 	// Create routing table
 	routingTable := &vmcp.RoutingTable{
-		Tools:     make(map[string]*vmcp.BackendTarget),
-		Resources: make(map[string]*vmcp.BackendTarget),
-		Prompts:   make(map[string]*vmcp.BackendTarget),
+		Tools:             make(map[string]*vmcp.BackendTarget),
+		Resources:         make(map[string]*vmcp.BackendTarget),
+		ResourceTemplates: make(map[string]*vmcp.BackendTarget),
+		Prompts:           make(map[string]*vmcp.BackendTarget),
 	}
 
 	// Convert resolved tools to final vmcp.Tool format
@@ -320,18 +476,32 @@ func (a *defaultAggregator) MergeCapabilities(
 	for _, resolvedTool := range resolved.Tools {
 		// Check if this tool should be excluded from the advertised list
 		// ExcludeAll and Filter only affect advertising, not routing
-		shouldAdvertise := a.shouldAdvertiseTool(resolvedTool.BackendID, resolvedTool.OriginalName)
+		// The sign-in tool is vMCP's own tool, not a backend tool: the filters exist to
+		// hide backend tools, and hiding it would leave the user unable to connect.
+		isSignIn := resolvedTool.SignIn != nil
+		shouldAdvertise := isSignIn || a.shouldAdvertiseTool(resolvedTool.BackendID, resolvedTool.OriginalName)
 
 		if shouldAdvertise {
 			tools = append(tools, vmcp.Tool{
 				Name:         resolvedTool.ResolvedName,
+				Title:        resolvedTool.Title,
 				Description:  resolvedTool.Description,
 				InputSchema:  resolvedTool.InputSchema,
 				OutputSchema: resolvedTool.OutputSchema,
 				Annotations:  resolvedTool.Annotations,
 				BackendID:    resolvedTool.BackendID,
+				SignIn:       resolvedTool.SignIn,
 			})
 		}
+
+		// The sign-in tool stays out of the routing table: a composite step that routes
+		// through it would dispatch the call to the backend, skipping the core's sign-in
+		// answer, and would count as an accessible step.
+		if isSignIn {
+			continue
+		}
+
+		originalCapabilityName := actualBackendCapabilityName(a.toolConfigMap, resolvedTool.BackendID, resolvedTool.OriginalName)
 
 		// ALWAYS add to routing table (for composite tools to call excluded backend tools)
 		// Look up full backend information from registry
@@ -341,7 +511,7 @@ func (a *defaultAggregator) MergeCapabilities(
 				"backend", resolvedTool.BackendID, "tool", resolvedTool.ResolvedName)
 			routingTable.Tools[resolvedTool.ResolvedName] = &vmcp.BackendTarget{
 				WorkloadID:             resolvedTool.BackendID,
-				OriginalCapabilityName: actualBackendCapabilityName(a.toolConfigMap, resolvedTool.BackendID, resolvedTool.OriginalName),
+				OriginalCapabilityName: originalCapabilityName,
 			}
 		} else {
 			// Use the backendToTarget helper from registry package
@@ -349,7 +519,7 @@ func (a *defaultAggregator) MergeCapabilities(
 			// Store the actual backend capability name for forwarding to backend.
 			// resolvedTool.OriginalName is the post-override name; reverse the override
 			// to get the name the backend itself uses.
-			target.OriginalCapabilityName = actualBackendCapabilityName(a.toolConfigMap, resolvedTool.BackendID, resolvedTool.OriginalName)
+			target.OriginalCapabilityName = originalCapabilityName
 			routingTable.Tools[resolvedTool.ResolvedName] = target
 		}
 	}
@@ -358,41 +528,16 @@ func (a *defaultAggregator) MergeCapabilities(
 		return tools[i].Name < tools[j].Name
 	})
 
-	// Add resources to routing table
-	for _, resource := range resolved.Resources {
-		backend := registry.Get(ctx, resource.BackendID)
-		if backend == nil {
-			slog.Warn("backend not found in registry for resource, creating minimal target",
-				"backend", resource.BackendID, "resource", resource.URI)
-			routingTable.Resources[resource.URI] = &vmcp.BackendTarget{
-				WorkloadID:             resource.BackendID,
-				OriginalCapabilityName: resource.URI,
-			}
-		} else {
-			target := vmcp.BackendToTarget(backend)
-			// Store the original resource URI for forwarding to backend
-			target.OriginalCapabilityName = resource.URI
-			routingTable.Resources[resource.URI] = target
-		}
-	}
-
-	// Add prompts to routing table
-	for _, prompt := range resolved.Prompts {
-		backend := registry.Get(ctx, prompt.BackendID)
-		if backend == nil {
-			slog.Warn("backend not found in registry for prompt, creating minimal target",
-				"backend", prompt.BackendID, "prompt", prompt.Name)
-			routingTable.Prompts[prompt.Name] = &vmcp.BackendTarget{
-				WorkloadID:             prompt.BackendID,
-				OriginalCapabilityName: prompt.Name,
-			}
-		} else {
-			target := vmcp.BackendToTarget(backend)
-			// Store the original prompt name for forwarding to backend
-			target.OriginalCapabilityName = prompt.Name
-			routingTable.Prompts[prompt.Name] = target
-		}
-	}
+	// Add resources, resource templates, and prompts to the routing table.
+	// ResolveConflicts is the enforcement point that makes their identities
+	// unique (see the capability_conflicts.go header), but Merge is
+	// independently callable, so as defence in depth each merge helper keeps
+	// a duplicate out of both the routing table and the advertised list
+	// (first wins, loudly) rather than silently overwriting the earlier
+	// routing entry.
+	resources := mergeResources(ctx, resolved.Resources, registry, routingTable)
+	templates := mergeResourceTemplates(ctx, resolved.ResourceTemplates, registry, routingTable)
+	prompts := mergePrompts(ctx, resolved.Prompts, registry, routingTable)
 
 	// Determine conflict strategy used
 	conflictStrategy := vmcp.ConflictStrategyPrefix // Default
@@ -404,20 +549,26 @@ func (a *defaultAggregator) MergeCapabilities(
 		}
 	}
 
-	// Create final aggregated view
+	// Create final aggregated view. The advertised lists are the ones built
+	// alongside the routing tables above, so advertising and routing always
+	// agree on which entry owns a duplicated identity.
 	aggregated := &AggregatedCapabilities{
-		Tools:            tools,
-		Resources:        resolved.Resources,
-		Prompts:          resolved.Prompts,
-		SupportsLogging:  resolved.SupportsLogging,
-		SupportsSampling: resolved.SupportsSampling,
-		RoutingTable:     routingTable,
+		SignInNames:       resolved.SignInNames,
+		Pending:           resolved.Pending,
+		Tools:             tools,
+		Resources:         resources,
+		ResourceTemplates: templates,
+		Prompts:           prompts,
+		SupportsLogging:   resolved.SupportsLogging,
+		SupportsSampling:  resolved.SupportsSampling,
+		RoutingTable:      routingTable,
 		Metadata: &AggregationMetadata{
-			BackendCount:     0, // Will be set by caller
-			ToolCount:        len(tools),
-			ResourceCount:    len(resolved.Resources),
-			PromptCount:      len(resolved.Prompts),
-			ConflictStrategy: conflictStrategy,
+			BackendCount:          0, // Will be set by caller
+			ToolCount:             len(tools),
+			ResourceCount:         len(resources),
+			ResourceTemplateCount: len(templates),
+			PromptCount:           len(prompts),
+			ConflictStrategy:      conflictStrategy,
 		},
 	}
 
@@ -434,6 +585,149 @@ func (a *defaultAggregator) MergeCapabilities(
 		"prompts", aggregated.Metadata.PromptCount)
 
 	return aggregated, nil
+}
+
+// signInToolName is the backend-side name of the sign-in tool.
+const signInToolName = "sign_in"
+
+// defaultSignInName names the sign-in tool for a backend. Only the prefix
+// strategy prefixes tool names with the configured format; the others leave
+// names bare, so the backend ID is the only disambiguator available.
+func (a *defaultAggregator) defaultSignInName(backendID string) string {
+	if a.strategy == vmcp.ConflictStrategyPrefix {
+		return applyPrefixFormat(a.promptNaming.prefixFormat, backendID, signInToolName)
+	}
+	return backendID + "_" + signInToolName
+}
+
+// addSignInTools reserves the sign-in name of every backend in the view (the
+// configured IDs and the ones in capabilities), drops any backend tool that
+// carries a reserved name, and adds a sign-in tool for each pending backend. It
+// returns the backend ID to sign-in name map.
+//
+// A name that two or more backends share is still reserved, but none of them
+// gets a sign-in tool or a map entry for it. A name that is not valid (see
+// validSignInName) is skipped: nothing is reserved or listed for it. Both are
+// logged at DEBUG because views with a pending backend are rebuilt on every
+// request.
+//
+// It runs after the conflict resolver so that two pending backends cannot
+// collide on a shared name inside the resolver (an error under manual, a
+// single survivor under priority).
+func (a *defaultAggregator) addSignInTools(
+	ctx context.Context,
+	tools map[string]*ResolvedTool,
+	capabilities map[string]*BackendCapabilities,
+	configuredIDs []string,
+) map[string]string {
+	idSet := make(map[string]struct{}, len(configuredIDs)+len(capabilities))
+	for _, id := range configuredIDs {
+		idSet[id] = struct{}{}
+	}
+	for id := range capabilities {
+		idSet[id] = struct{}{}
+	}
+	backendIDs := slices.Sorted(maps.Keys(idSet))
+
+	backendsByName := make(map[string][]string, len(backendIDs))
+	for _, id := range backendIDs {
+		name := a.signInName(id)
+		if !validSignInName(name) {
+			slog.DebugContext(ctx, "backend has no sign-in tool: its sign-in tool name is not valid",
+				"backend", id, "tool", name)
+			continue
+		}
+		backendsByName[name] = append(backendsByName[name], id)
+	}
+	names := make(map[string]string, len(backendIDs))
+	for name, ids := range backendsByName {
+		if len(ids) > 1 {
+			slog.DebugContext(ctx, "no backend gets a sign-in tool: they share one sign-in tool name",
+				"tool", name, "backends", ids)
+			continue
+		}
+		names[ids[0]] = name
+	}
+
+	for key, tool := range tools {
+		if ids, reserved := backendsByName[tool.ResolvedName]; reserved {
+			slog.DebugContext(ctx, "dropping tool whose name is reserved for a sign-in tool",
+				"tool", tool.ResolvedName, "backend", tool.BackendID, "reserved_for", ids)
+			delete(tools, key)
+		}
+	}
+
+	strategy := a.strategy
+	if strategy == "" {
+		strategy = vmcp.ConflictStrategyPrefix
+	}
+	for _, id := range backendIDs {
+		name, ok := names[id]
+		caps := capabilities[id]
+		if !ok || caps == nil || caps.Pending == nil {
+			continue
+		}
+		tools[name] = &ResolvedTool{
+			ResolvedName: name,
+			OriginalName: signInToolName,
+			Title:        "Connect " + id,
+			Description: fmt.Sprintf("The %s server needs you to connect your account before its tools can be used. "+
+				"Call this tool to connect it; after you connect, list tools again.", id),
+			InputSchema:               map[string]any{"type": "object", "additionalProperties": false},
+			BackendID:                 id,
+			ConflictResolutionApplied: strategy,
+			SignIn:                    &vmcp.SignInMarker{Server: id, Provider: caps.Pending.Provider},
+		}
+	}
+	return names
+}
+
+// validSignInName reports whether name is 1-128 characters of letters, digits,
+// underscore, dot and hyphen, the tool name form the MCP specification allows.
+func validSignInName(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '.', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// unavailableLists maps each queried backend that reported a transiently
+// unavailable list to those lists, or returns nil when none did.
+func unavailableLists(capabilities map[string]*BackendCapabilities) map[string][]string {
+	var out map[string][]string
+	for id, caps := range capabilities {
+		if len(caps.UnavailableLists) == 0 {
+			continue
+		}
+		if out == nil {
+			out = make(map[string][]string)
+		}
+		out[id] = slices.Clone(caps.UnavailableLists)
+	}
+	return out
+}
+
+// pendingBackends maps each queried backend that is pending upstream
+// authorization to its error, or returns nil when none is.
+func pendingBackends(capabilities map[string]*BackendCapabilities) map[string]*authtypes.DelegatedAuthRequiredError {
+	var out map[string]*authtypes.DelegatedAuthRequiredError
+	for id, caps := range capabilities {
+		if caps.Pending == nil {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]*authtypes.DelegatedAuthRequiredError)
+		}
+		out[id] = caps.Pending
+	}
+	return out
 }
 
 // AggregateCapabilities is a convenience method that performs the full aggregation pipeline:
@@ -471,7 +765,11 @@ func (a *defaultAggregator) AggregateCapabilities(
 	}
 
 	// Step 3: Resolve conflicts
-	resolved, err := a.ResolveConflicts(ctx, capabilities)
+	configuredIDs := make([]string, 0, len(backends))
+	for _, b := range backends {
+		configuredIDs = append(configuredIDs, b.ID)
+	}
+	resolved, err := a.resolveConflicts(ctx, capabilities, configuredIDs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve conflicts: %w", err)
 	}
@@ -484,6 +782,7 @@ func (a *defaultAggregator) AggregateCapabilities(
 
 	// Update metadata with backend count
 	aggregated.Metadata.BackendCount = len(backends)
+	aggregated.UnavailableLists = unavailableLists(capabilities)
 
 	span.SetAttributes(
 		attribute.Int("aggregated.backends", aggregated.Metadata.BackendCount),
@@ -498,6 +797,120 @@ func (a *defaultAggregator) AggregateCapabilities(
 		"resources", aggregated.Metadata.ResourceCount, "prompts", aggregated.Metadata.PromptCount)
 
 	return aggregated, nil
+}
+
+// mergeResources adds resources to the routing table (keyed by URI) and
+// returns the advertised resource list. A URI already present in the routing
+// table is dropped from both, with a warning (first wins), so advertising and
+// routing always agree on which backend owns a URI.
+func mergeResources(
+	ctx context.Context,
+	resolved []vmcp.Resource,
+	registry vmcp.BackendRegistry,
+	routingTable *vmcp.RoutingTable,
+) []vmcp.Resource {
+	resources := make([]vmcp.Resource, 0, len(resolved))
+	for _, resource := range resolved {
+		if existing, duplicate := routingTable.Resources[resource.URI]; duplicate {
+			slog.Warn("duplicate resource URI in resolved capabilities, keeping first",
+				"uri", resource.URI, "kept_backend", existing.WorkloadID, "dropped_backend", resource.BackendID)
+			continue
+		}
+		resources = append(resources, resource)
+		backend := registry.Get(ctx, resource.BackendID)
+		if backend == nil {
+			slog.Warn("backend not found in registry for resource, creating minimal target",
+				"backend", resource.BackendID, "resource", resource.URI)
+			routingTable.Resources[resource.URI] = &vmcp.BackendTarget{
+				WorkloadID:             resource.BackendID,
+				OriginalCapabilityName: resource.URI,
+			}
+		} else {
+			target := vmcp.BackendToTarget(backend)
+			// Store the original resource URI for forwarding to backend
+			target.OriginalCapabilityName = resource.URI
+			routingTable.Resources[resource.URI] = target
+		}
+	}
+	return resources
+}
+
+// mergeResourceTemplates adds resource templates to the routing table (keyed
+// by URI-template string) and returns the advertised template list.
+// Pass-through, mirroring resources: no URI-template rewriting, and the same
+// first-wins guard against duplicate template strings.
+//
+// OriginalCapabilityName is intentionally left empty. A resources/read routed
+// via a template carries the client's CONCRETE, already-expanded URI (e.g.
+// file:///logs/2025-01-01.txt); the backend performs its own template
+// expansion, so that concrete URI must reach it verbatim. Setting
+// OriginalCapabilityName to the template string would make
+// GetBackendCapabilityName replace the concrete URI with the unexpanded
+// template, and the backend would return unsubstituted content. vMCP does not
+// rename templates, so no name translation is needed here.
+func mergeResourceTemplates(
+	ctx context.Context,
+	resolved []vmcp.ResourceTemplate,
+	registry vmcp.BackendRegistry,
+	routingTable *vmcp.RoutingTable,
+) []vmcp.ResourceTemplate {
+	templates := make([]vmcp.ResourceTemplate, 0, len(resolved))
+	for _, template := range resolved {
+		if existing, duplicate := routingTable.ResourceTemplates[template.URITemplate]; duplicate {
+			slog.Warn("duplicate resource template in resolved capabilities, keeping first",
+				"resource_template", template.URITemplate,
+				"kept_backend", existing.WorkloadID, "dropped_backend", template.BackendID)
+			continue
+		}
+		templates = append(templates, template)
+		backend := registry.Get(ctx, template.BackendID)
+		if backend == nil {
+			slog.Warn("backend not found in registry for resource template, creating minimal target",
+				"backend", template.BackendID, "resource_template", template.URITemplate)
+			routingTable.ResourceTemplates[template.URITemplate] = &vmcp.BackendTarget{
+				WorkloadID: template.BackendID,
+			}
+		} else {
+			routingTable.ResourceTemplates[template.URITemplate] = vmcp.BackendToTarget(backend)
+		}
+	}
+	return templates
+}
+
+// mergePrompts adds prompts to the routing table, keyed by resolved
+// (advertised) name, and returns the advertised prompt list, with the same
+// first-wins guard against duplicate resolved names.
+func mergePrompts(
+	ctx context.Context,
+	resolved []ResolvedPrompt,
+	registry vmcp.BackendRegistry,
+	routingTable *vmcp.RoutingTable,
+) []vmcp.Prompt {
+	prompts := make([]vmcp.Prompt, 0, len(resolved))
+	for _, prompt := range resolved {
+		if existing, duplicate := routingTable.Prompts[prompt.Name]; duplicate {
+			slog.Warn("duplicate prompt name in resolved capabilities, keeping first",
+				"prompt", prompt.Name, "kept_backend", existing.WorkloadID, "dropped_backend", prompt.BackendID)
+			continue
+		}
+		prompts = append(prompts, prompt.Prompt)
+		backend := registry.Get(ctx, prompt.BackendID)
+		if backend == nil {
+			slog.Warn("backend not found in registry for prompt, creating minimal target",
+				"backend", prompt.BackendID, "prompt", prompt.Name)
+			routingTable.Prompts[prompt.Name] = &vmcp.BackendTarget{
+				WorkloadID:             prompt.BackendID,
+				OriginalCapabilityName: prompt.OriginalName,
+			}
+		} else {
+			target := vmcp.BackendToTarget(backend)
+			// Store the backend's own prompt name so prompts/get on a renamed
+			// prompt forwards the name the backend actually knows.
+			target.OriginalCapabilityName = prompt.OriginalName
+			routingTable.Prompts[prompt.Name] = target
+		}
+	}
+	return prompts
 }
 
 // actualBackendCapabilityName returns the real capability name the backend uses,
@@ -526,10 +939,13 @@ func actualBackendCapabilityName(toolConfigMap map[string]*config.WorkloadToolCo
 // shouldAdvertiseTool returns true if a tool from the given backend should be
 // advertised to MCP clients (included in tools/list response).
 //
-// ExcludeAll, Filter, and per-workload settings control advertising, not routing:
-// - Tools excluded via ExcludeAll are NOT advertised to MCP clients
-// - Tools not matching Filter are NOT advertised to MCP clients
-// - BUT they ARE available in the routing table for composite tools to use
+// ExcludeAll, Filter, DefaultToolVisibility, and per-workload settings control
+// advertising, not routing:
+//   - Tools excluded via ExcludeAll are NOT advertised to MCP clients
+//   - Tools not matching Filter are NOT advertised to MCP clients
+//   - Under DefaultToolVisibility "deny", tools from a backend with no per-workload
+//     config are NOT advertised to MCP clients
+//   - BUT they ARE available in the routing table for composite tools to use
 //
 // This enables the use case where you want to hide raw backend tools from
 // direct client access while still allowing curated composite workflows to use them.
@@ -546,8 +962,11 @@ func (a *defaultAggregator) shouldAdvertiseTool(backendID, originalToolName stri
 	// Check per-workload settings
 	wlConfig, exists := a.toolConfigMap[backendID]
 	if !exists {
-		// No config for this backend, advertise the tool
-		return true
+		// No config for this backend. Under the default ("allow"), advertise the
+		// tool; under "deny", withhold it so only backends named in the config
+		// contribute tools. A backend WITH a config is opted in either way — its
+		// own ExcludeAll/Filter decide below.
+		return !a.denyUnlisted
 	}
 
 	// Check per-workload ExcludeAll setting

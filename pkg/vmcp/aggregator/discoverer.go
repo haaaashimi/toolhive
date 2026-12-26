@@ -6,7 +6,7 @@
 // This file contains:
 //   - Unified backend discoverer implementation (works with both CLI and Kubernetes)
 //   - Factory function to create BackendDiscoverer based on runtime environment
-//   - WorkloadDiscoverer interface and implementations are in pkg/vmcp/workloads
+//   - The workload Discoverer contract is in pkg/vmcp/discovery
 //
 // The BackendDiscoverer interface is defined in aggregator.go.
 package aggregator
@@ -17,19 +17,17 @@ import (
 	"log/slog"
 	"sort"
 
-	rt "github.com/stacklok/toolhive/pkg/container/runtime"
-	"github.com/stacklok/toolhive/pkg/groups"
+	groups "github.com/stacklok/toolhive/pkg/groups/types"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
+	"github.com/stacklok/toolhive/pkg/vmcp/discovery"
 	"github.com/stacklok/toolhive/pkg/vmcp/headerforward/wirefmt"
-	"github.com/stacklok/toolhive/pkg/vmcp/workloads"
-	workloadsmgr "github.com/stacklok/toolhive/pkg/workloads"
 )
 
 // backendDiscoverer discovers backend MCP servers using a WorkloadDiscoverer.
 // This is a unified discoverer that works with both CLI and Kubernetes workloads.
 type backendDiscoverer struct {
-	workloadsManager workloads.Discoverer
+	workloadsManager discovery.Discoverer
 	groupsManager    groups.Manager
 	authConfig       *config.OutgoingAuthConfig
 	staticBackends   []config.StaticBackendConfig // Pre-configured backends for static mode
@@ -51,7 +49,7 @@ type backendDiscoverer struct {
 // The authConfig parameter configures authentication for discovered backends.
 // If nil, backends will have no authentication configured.
 func NewUnifiedBackendDiscoverer(
-	workloadsManager workloads.Discoverer,
+	workloadsManager discovery.Discoverer,
 	groupsManager groups.Manager,
 	authConfig *config.OutgoingAuthConfig,
 ) BackendDiscoverer {
@@ -88,7 +86,8 @@ func NewUnifiedBackendDiscovererWithStaticBackends(
 
 // NewBackendDiscoverer creates a unified BackendDiscoverer based on the runtime environment.
 // It automatically detects whether to use CLI (Docker/Podman) or Kubernetes workloads
-// and creates the appropriate WorkloadDiscoverer implementation.
+// and creates the appropriate WorkloadDiscoverer implementation, which requires
+// pkg/vmcp/discovery/environment to be linked in.
 //
 // Parameters:
 //   - ctx: Context for creating managers
@@ -103,21 +102,9 @@ func NewBackendDiscoverer(
 	groupsManager groups.Manager,
 	authConfig *config.OutgoingAuthConfig,
 ) (BackendDiscoverer, error) {
-	var workloadDiscoverer workloads.Discoverer
-
-	if rt.IsKubernetesRuntime() {
-		k8sDiscoverer, err := workloads.NewK8SDiscoverer() // Uses detected namespace for CLI usage
-		if err != nil {
-			return nil, fmt.Errorf("failed to create Kubernetes workload discoverer: %w", err)
-		}
-		workloadDiscoverer = k8sDiscoverer
-	} else {
-		manager, err := workloadsmgr.NewManager(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create workload manager: %w", err)
-		}
-		// Wrap CLI manager with adapter to implement Discoverer interface
-		workloadDiscoverer = workloadsmgr.NewDiscovererAdapter(manager)
+	workloadDiscoverer, err := discovery.NewRuntimeDiscoverer(ctx)
+	if err != nil {
+		return nil, err
 	}
 	return NewUnifiedBackendDiscoverer(workloadDiscoverer, groupsManager, authConfig), nil
 }
@@ -220,49 +207,11 @@ func (d *backendDiscoverer) Discover(ctx context.Context, groupRef string) (back
 // applyAuthConfigToBackend applies authentication configuration to a backend based on the source mode.
 // It determines whether to use discovered auth from the MCPServer or auth from the vMCP config.
 //
-// Auth resolution logic:
-// - "discovered" mode: Use discovered auth if available, otherwise fall back to Default or backend-specific config
-// - "inline" mode (or ""): Always use config-based auth, ignore discovered auth
-// - unknown mode: Default to config-based auth for safety
-//
-// When useDiscoveredAuth is false, ResolveForBackend is called which handles:
-// 1. Backend-specific config (d.authConfig.Backends[backendName])
-// 2. Default config fallback (d.authConfig.Default)
-// 3. No auth if neither is configured
+// The resolution logic lives in config.OutgoingAuthConfig.ApplyToBackend so the
+// Kubernetes backend watcher's reconciler applies the exact same semantics when it
+// rebuilds a backend (see pkg/vmcp/k8s).
 func (d *backendDiscoverer) applyAuthConfigToBackend(backend *vmcp.Backend, backendName string) {
-	if d.authConfig == nil {
-		return
-	}
-
-	// Determine if we should use discovered auth or config-based auth
-	var useDiscoveredAuth bool
-	switch d.authConfig.Source {
-	case "discovered":
-		// In discovered mode, use auth discovered from MCPServer (if any exists)
-		// If no auth is discovered, fall back to config-based auth via ResolveForBackend
-		// which will use backend-specific config, then Default, then no auth
-		useDiscoveredAuth = backend.AuthConfig != nil
-	case "inline", "":
-		// For inline mode or empty source, always use config-based auth
-		// Ignore any discovered auth from backends
-		useDiscoveredAuth = false
-	default:
-		// Unknown source mode - default to config-based auth for safety
-		slog.Warn("unknown auth source mode, defaulting to config-based auth", "source", d.authConfig.Source)
-		useDiscoveredAuth = false
-	}
-
-	if useDiscoveredAuth {
-		// Keep the auth discovered from MCPServer (already populated in backend)
-		slog.Debug("backend using discovered auth strategy", "backend", backendName, "strategy", backend.AuthConfig.Type)
-	} else {
-		// Use auth from config (inline mode)
-		authConfig := d.authConfig.ResolveForBackend(backendName)
-		if authConfig != nil {
-			backend.AuthConfig = authConfig
-			slog.Debug("backend configured with auth strategy from config", "backend", backendName, "strategy", authConfig.Type)
-		}
-	}
+	d.authConfig.ApplyToBackend(backend, backendName)
 }
 
 // discoverFromStaticConfig converts pre-configured static backends into vmcp.Backend objects

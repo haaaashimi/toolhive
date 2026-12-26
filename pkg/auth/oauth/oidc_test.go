@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -379,6 +380,20 @@ func TestValidateOIDCDocument(t *testing.T) {
 					Issuer:        "https://example.com",
 					TokenEndpoint: "https://example.com/token",
 					JWKSURI:       "https://example.com/jwks",
+				},
+			},
+			expectedIssuer: "https://example.com",
+			expectError:    true,
+			errorMsg:       "missing authorization_endpoint",
+		},
+		{
+			name: "token-exchange metadata without authorization endpoint",
+			doc: &oauthproto.OIDCDiscoveryDocument{
+				AuthorizationServerMetadata: oauthproto.AuthorizationServerMetadata{
+					Issuer:              "https://example.com",
+					TokenEndpoint:       "https://example.com/token",
+					JWKSURI:             "https://example.com/jwks",
+					GrantTypesSupported: []string{oauthproto.GrantTypeTokenExchange},
 				},
 			},
 			expectedIssuer: "https://example.com",
@@ -1156,6 +1171,7 @@ func TestCreateOAuthConfigFromOIDC_Production(t *testing.T) {
 				JWKSURI:                       server.URL + "/jwks",
 				UserinfoEndpoint:              server.URL + "/userinfo",
 				CodeChallengeMethodsSupported: []string{"S256", "plain"},
+				AuthorizationResponseIssParameterSupported: true,
 			},
 		}
 
@@ -1189,6 +1205,9 @@ func TestCreateOAuthConfigFromOIDC_Production(t *testing.T) {
 				assert.Equal(t, "test-secret", config.ClientSecret)
 				assert.Equal(t, server.URL+"/auth", config.AuthURL)
 				assert.Equal(t, server.URL+"/token", config.TokenURL)
+				// The verified issuer and its RFC 9207 flag reach the callback check.
+				assert.Equal(t, server.URL, config.Issuer)
+				assert.True(t, config.RequireIssParameter)
 				assert.Equal(t, []string{"openid", "profile", "email"}, config.Scopes)
 				assert.True(t, config.UsePKCE) // Should be enabled due to server support
 			},
@@ -1258,6 +1277,7 @@ func TestCreateOAuthConfigFromOIDC_Production(t *testing.T) {
 				0,  // Use auto-select port for tests
 				"", // No resource
 				client,
+				false,
 			)
 
 			if tt.expectError {
@@ -1273,6 +1293,128 @@ func TestCreateOAuthConfigFromOIDC_Production(t *testing.T) {
 			if tt.validate != nil {
 				tt.validate(t, config)
 			}
+		})
+	}
+}
+
+func TestCreateOAuthConfigFromOIDC_PrivateIPPolicy(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name            string
+		blockPrivateIPs bool
+		wantErr         bool
+	}{
+		{name: "blocks loopback issuer", blockPrivateIPs: true, wantErr: true},
+		{name: "allows loopback issuer", blockPrivateIPs: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var hits atomic.Int32
+			var server *httptest.Server
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(oauthproto.OIDCDiscoveryDocument{
+					AuthorizationServerMetadata: oauthproto.AuthorizationServerMetadata{
+						Issuer:                server.URL,
+						AuthorizationEndpoint: server.URL + "/authorize",
+						TokenEndpoint:         server.URL + "/token",
+						JWKSURI:               server.URL + "/jwks",
+						RegistrationEndpoint:  server.URL + "/register",
+						// With both, the OAuth document is not fetched as well.
+						AuthorizationResponseIssParameterSupported: true,
+					},
+				})
+			}))
+			t.Cleanup(server.Close)
+
+			config, err := CreateOAuthConfigFromOIDC(
+				context.Background(), server.URL, "test-client", "", nil, true, 0, "", tt.blockPrivateIPs,
+			)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.ErrorContains(t, err, networking.ErrPrivateIpAddress)
+				assert.Nil(t, config)
+				assert.Zero(t, hits.Load(), "blocked issuer must not reach the listener")
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, server.URL+"/authorize", config.AuthURL)
+			assert.Equal(t, server.URL+"/token", config.TokenURL)
+			assert.Equal(t, int32(1), hits.Load())
+		})
+	}
+}
+
+// TestCreateOAuthConfigFromOIDC_MergesIssParameterFlag pins that the RFC 9207
+// flag is taken from the same-issuer OAuth metadata whenever the OIDC document
+// does not advertise it, whichever document has a registration_endpoint, so the
+// flow requires iss.
+func TestCreateOAuthConfigFromOIDC_MergesIssParameterFlag(t *testing.T) {
+	t.Parallel()
+
+	sameIssuer := func(issuer string) string { return issuer }
+	tests := []struct {
+		name        string
+		oauthIssuer func(issuer string) string
+		// oidcRegistration gives the OIDC document a registration endpoint.
+		oidcRegistration bool
+		// oauthNoRegistration leaves the OAuth document without one.
+		oauthNoRegistration bool
+		wantRequired        bool
+	}{
+		{name: "same issuer", oauthIssuer: sameIssuer, wantRequired: true},
+		{name: "same issuer, OIDC document has a registration endpoint", oauthIssuer: sameIssuer,
+			oidcRegistration: true, wantRequired: true},
+		{name: "same issuer, OAuth document has no registration endpoint", oauthIssuer: sameIssuer,
+			oauthNoRegistration: true, wantRequired: true},
+		{name: "other issuer is not merged",
+			oauthIssuer: func(string) string { return "https://other.example.com" }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var server *httptest.Server
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				metadata := oauthproto.AuthorizationServerMetadata{
+					Issuer:                server.URL,
+					AuthorizationEndpoint: server.URL + "/authorize",
+					TokenEndpoint:         server.URL + "/token",
+					JWKSURI:               server.URL + "/jwks",
+				}
+				switch r.URL.Path {
+				case oauthproto.WellKnownOIDCPath:
+					if tt.oidcRegistration {
+						metadata.RegistrationEndpoint = server.URL + "/register"
+					}
+				case oauthproto.WellKnownOAuthServerPath:
+					metadata.Issuer = tt.oauthIssuer(server.URL)
+					if !tt.oauthNoRegistration {
+						metadata.RegistrationEndpoint = server.URL + "/register"
+					}
+					metadata.AuthorizationResponseIssParameterSupported = true
+				default:
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(oauthproto.OIDCDiscoveryDocument{AuthorizationServerMetadata: metadata})
+			}))
+			t.Cleanup(server.Close)
+
+			config, err := CreateOAuthConfigFromOIDC(
+				context.Background(), server.URL, "test-client", "", nil, true, 0, "", false,
+			)
+			require.NoError(t, err)
+			assert.Equal(t, server.URL, config.Issuer)
+			assert.Equal(t, tt.wantRequired, config.RequireIssParameter)
 		})
 	}
 }
@@ -1461,6 +1603,103 @@ func TestBuildWellKnownURLs(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.expectedOIDCURL, oidcURL, "OIDC URL should match expected")
 			assert.Equal(t, tt.expectedOAuthURL, oauthURL, "OAuth URL should match expected")
+		})
+	}
+}
+
+// TestNewOIDCDiscoveryTransport_BoundsIdleConnectionPool pins that the OIDC
+// discovery transport bounds its pool in both dial modes. This is one of the
+// exact sites #6483 names; a zero IdleConnTimeout would pin a socket and its
+// goroutine pair for the process lifetime.
+func TestNewOIDCDiscoveryTransport_BoundsIdleConnectionPool(t *testing.T) {
+	t.Parallel()
+
+	for _, blockPrivateIPs := range []bool{false, true} {
+		transport := newOIDCDiscoveryTransport(blockPrivateIPs)
+		assert.Equal(t, 90*time.Second, transport.IdleConnTimeout)
+		assert.Equal(t, 100, transport.MaxIdleConns)
+		assert.Equal(t, 4, transport.MaxIdleConnsPerHost)
+		assert.Equal(t, blockPrivateIPs, transport.DisableKeepAlives,
+			"blockPrivateIPs must disable keep-alive so pooling cannot skip the per-dial SSRF check")
+	}
+}
+
+func TestDiscoverOIDCEndpoints_OAuthFallbackMergesCapabilities(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name               string
+		oidcScopes         []string
+		oidcGrantTypes     []string
+		oauthScopes        []string
+		oauthGrantTypes    []string
+		wantScopes         []string
+		wantGrantTypes     []string
+		wantCIMD           bool
+		oauthCIMDSupported bool
+	}{
+		{
+			name:               "merges scopes_supported and grant_types_supported when OIDC omits them",
+			oauthScopes:        []string{"openid", "profile", "offline_access"},
+			oauthGrantTypes:    []string{"authorization_code", "refresh_token"},
+			oauthCIMDSupported: true,
+			wantScopes:         []string{"openid", "profile", "offline_access"},
+			wantGrantTypes:     []string{"authorization_code", "refresh_token"},
+			wantCIMD:           true,
+		},
+		{
+			name:            "preserves OIDC scopes_supported and grant_types_supported when already present",
+			oidcScopes:      []string{"openid"},
+			oidcGrantTypes:  []string{"authorization_code"},
+			oauthScopes:     []string{"openid", "offline_access"},
+			oauthGrantTypes: []string{"authorization_code", "refresh_token"},
+			wantScopes:      []string{"openid"},
+			wantGrantTypes:  []string{"authorization_code"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var server *httptest.Server
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case oauthproto.WellKnownOIDCPath:
+					_ = json.NewEncoder(w).Encode(oauthproto.OIDCDiscoveryDocument{
+						AuthorizationServerMetadata: oauthproto.AuthorizationServerMetadata{
+							Issuer:                server.URL,
+							AuthorizationEndpoint: server.URL + "/authorize",
+							TokenEndpoint:         server.URL + "/token",
+							JWKSURI:               server.URL + "/jwks",
+							ScopesSupported:       tc.oidcScopes,
+							GrantTypesSupported:   tc.oidcGrantTypes,
+							// RegistrationEndpoint intentionally omitted to trigger OAuth AS metadata fallback.
+						},
+					})
+				case oauthproto.WellKnownOAuthServerPath:
+					_ = json.NewEncoder(w).Encode(oauthproto.AuthorizationServerMetadata{
+						Issuer:                            server.URL,
+						AuthorizationEndpoint:             server.URL + "/authorize",
+						TokenEndpoint:                     server.URL + "/token",
+						RegistrationEndpoint:              server.URL + "/register",
+						ScopesSupported:                   tc.oauthScopes,
+						GrantTypesSupported:               tc.oauthGrantTypes,
+						ClientIDMetadataDocumentSupported: tc.oauthCIMDSupported,
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			doc, err := DiscoverOIDCEndpoints(t.Context(), server.URL, false)
+			require.NoError(t, err)
+			assert.Equal(t, server.URL+"/register", doc.RegistrationEndpoint)
+			assert.Equal(t, tc.wantScopes, doc.ScopesSupported)
+			assert.Equal(t, tc.wantGrantTypes, doc.GrantTypesSupported)
+			assert.Equal(t, tc.wantCIMD, doc.ClientIDMetadataDocumentSupported)
 		})
 	}
 }

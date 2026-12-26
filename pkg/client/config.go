@@ -18,7 +18,7 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/tailscale/hujson"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/stacklok/toolhive/pkg/llmgateway"
 	"github.com/stacklok/toolhive/pkg/transport/types"
@@ -45,8 +45,6 @@ type ClientApp string
 type LLMClientApp string
 
 const (
-	// RooCode represents the Roo Code extension for VS Code.
-	RooCode ClientApp = "roo-code"
 	// Cline represents the Cline extension for VS Code.
 	Cline ClientApp = "cline"
 	// Cursor represents the Cursor editor.
@@ -75,7 +73,8 @@ const (
 	OpenCode ClientApp = "opencode"
 	// Kiro represents the Kiro AI IDE.
 	Kiro ClientApp = "kiro"
-	// Antigravity represents the Google Antigravity IDE.
+	// Antigravity represents Google Antigravity: the App, the IDE, and the
+	// Antigravity CLI (agy), which share one MCP config and skills layout.
 	Antigravity ClientApp = "antigravity"
 	// Zed represents the Zed editor.
 	Zed ClientApp = "zed"
@@ -93,6 +92,12 @@ const (
 	Factory ClientApp = "factory"
 	// CopilotCli represents the GitHub Copilot CLI.
 	CopilotCli ClientApp = "copilot-cli"
+	// Qoder represents the Qoder IDE.
+	Qoder ClientApp = "qoder"
+	// Pi represents the Pi coding agent.
+	Pi ClientApp = "pi"
+	// T3Code represents T3 Code.
+	T3Code ClientApp = "t3-code"
 )
 
 const (
@@ -103,8 +108,9 @@ const (
 	Xcode LLMClientApp = "xcode"
 
 	// ClaudeDesktop represents the Claude Desktop app configured for LLM gateway
-	// routing via its "third-party inference" surface. Only LLM-gateway support is
-	// wired here (not MCP), so it is declared as LLMClientApp — same rationale as
+	// routing via its "third-party inference" surface. ToolHive workloads are not
+	// registered with it (remote MCP servers are added with "thv client
+	// connector" instead), so it is declared as LLMClientApp — same rationale as
 	// Xcode above.
 	ClaudeDesktop LLMClientApp = "claude-desktop"
 )
@@ -165,10 +171,11 @@ const (
 //   - ValueField names which ApplyConfig field to write. Valid values:
 //     "GatewayURL", "AnthropicBaseURL", "ProxyBaseURL", "ProxyOrigin",
 //     "TokenHelperCommand", "PlaceholderAPIKey", "ClaudeCodeHelperTTLMillis",
-//     "NodeTLSRejectUnauthorized", "BedrockDisableExperimentalBetas",
-//     "BedrockHaikuModel", "BedrockOpusModel", "BedrockSonnetModel". An
-//     unrecognised ValueField is a programming error and causes
-//     ConfigureLLMGateway to return an error.
+//     "NodeTLSRejectUnauthorized", "PromptCacheTTL",
+//     "PromptCache1HLegacy",
+//     "BedrockDisableExperimentalBetas", "BedrockHaikuModel",
+//     "BedrockOpusModel", "BedrockSonnetModel", "BedrockFableModel". An unrecognised ValueField is
+//     a programming error and causes ConfigureLLMGateway to return an error.
 //   - Literal is written verbatim into the settings key (e.g. a fixed auth
 //     type string). Use Literal instead of ValueField for constant values so
 //     that typos in ValueField are caught as errors rather than silently
@@ -182,8 +189,9 @@ type LLMGatewayKeySpec struct {
 	JSONPointer string // RFC 6901 path
 	// ValueField: "GatewayURL" | "AnthropicBaseURL" | "ProxyBaseURL" | "ProxyOrigin" |
 	// "TokenHelperCommand" | "PlaceholderAPIKey" | "ClaudeCodeHelperTTLMillis" |
-	// "NodeTLSRejectUnauthorized" | "BedrockDisableExperimentalBetas" |
-	// "BedrockHaikuModel" | "BedrockOpusModel" | "BedrockSonnetModel"
+	// "NodeTLSRejectUnauthorized" | "PromptCacheTTL" | "PromptCache1HLegacy" |
+	// "BedrockDisableExperimentalBetas" | "BedrockHaikuModel" |
+	// "BedrockOpusModel" | "BedrockSonnetModel" | "BedrockFableModel"
 	ValueField     string
 	Literal        string // constant value written verbatim; mutually exclusive with ValueField
 	ClearWhenEmpty bool   // remove the key when the resolved value is empty (ignored for Literal)
@@ -230,6 +238,23 @@ type clientAppConfig struct {
 	YAMLDefaults        map[string]any  // Default values to add to entries
 	// TOML-specific configuration (only used when Extension == TOML)
 	TOMLStorageType TOMLStorageType // How servers are stored in TOML (map or array)
+	// ConfigDirEnvVar names an environment variable that, when set, relocates
+	// the client's config directory. It replaces the home-relative directory
+	// holding SettingsFile and LLMSettingsFile (plus ConfigDirEnvVarSubPath
+	// when set), and the global skills directory becomes
+	// <dir>/<subpath...>/skills. A leading "~" expands to the home directory
+	// and a relative value resolves against the working directory.
+	ConfigDirEnvVar string
+	// ConfigDirEnvVarSubPath holds optional path segments appended beneath the
+	// directory named by ConfigDirEnvVar when the env var points to an app
+	// home rather than the settings subdirectory itself (e.g. T3CODE_HOME ->
+	// <dir>/userdata).
+	ConfigDirEnvVarSubPath []string
+	// ValidateServerName, when non-nil, validates an MCP server key before
+	// writing it to the client's configuration file. Returning an error
+	// wrapping ErrIncompatibleServerName prevents writing keys that the client
+	// would reject (e.g. breaking whole-file settings decoding).
+	ValidateServerName func(string) error
 	// Skill-specific configuration
 	SupportsSkills    bool     // Whether this client supports skills
 	SkillsGlobalPath  []string // Path segments for global skills dir (from home dir)
@@ -247,6 +272,10 @@ type clientAppConfig struct {
 	// home dir and PluginsGlobalPath. Same semantics as SkillsPlatformPrefix.
 	// If nil or missing an entry for the current OS, no prefix is added.
 	PluginsPlatformPrefix map[Platform][]string
+	// ReservedPluginNames lists plugin names GetPluginPath refuses for this
+	// client, at every scope, because their directory would collide with
+	// another client's plugin storage.
+	ReservedPluginNames []string
 	// LLM gateway configuration ─────────────────────────────────────────────
 	// LLMGatewayMode identifies the gateway integration strategy (direct token
 	// helper, proxy, credential helper, or Codex auth), or "" when unsupported.
@@ -301,6 +330,11 @@ type clientAppConfig struct {
 	// the client's local config. Setup warns when detected. Empty when the client
 	// has no managed-profile surface.
 	LLMManagedProfileDomain string
+	// LLMManagedSettingsRelPath is the path segments, under /etc, of the Linux
+	// managed settings file (e.g. claude-desktop/managed-settings.json) that,
+	// when present, overrides the client's local config. Setup warns when
+	// detected. Empty when the client has no Linux managed-settings surface.
+	LLMManagedSettingsRelPath []string
 }
 
 // extractServersKeyFromConfig extracts the servers key from MCPServersPathPrefix
@@ -329,43 +363,12 @@ var (
 	ErrConfigFileNotFound = fmt.Errorf("client config file not found")
 	// ErrUnsupportedClientType is returned when an unsupported client type is provided
 	ErrUnsupportedClientType = fmt.Errorf("unsupported client type")
+	// ErrIncompatibleServerName is returned when a workload name violates a
+	// client's MCP server naming constraints.
+	ErrIncompatibleServerName = fmt.Errorf("server name is incompatible with client")
 )
 
 var supportedClientIntegrations = []clientAppConfig{
-	{
-		ClientType:  RooCode,
-		Description: "VS Code Roo Code extension",
-		Deprecated:  true,
-		DeprecationMessage: "The Roo Code VS Code extension has been discontinued (last release May 15, 2026)\n" +
-			"and its repository has been archived. Support for this client will be removed in a\n" +
-			"future ToolHive release. The Roo Code team recommends migrating to Cline:\n" +
-			"  thv client register cline",
-		SettingsFile: "mcp_settings.json",
-		RelPath: []string{
-			"Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings",
-		},
-		PlatformPrefix: map[Platform][]string{
-			PlatformLinux:   {".config"},
-			PlatformDarwin:  {"Library", "Application Support"},
-			PlatformWindows: {"AppData", "Roaming"},
-		},
-		MCPServersPathPrefix: "/mcpServers",
-		Extension:            JSON,
-		SupportedTransportTypesMap: map[types.TransportType]string{
-			types.TransportTypeStdio:          "streamable-http",
-			types.TransportTypeSSE:            "sse",
-			types.TransportTypeStreamableHTTP: "streamable-http",
-		},
-		IsTransportTypeFieldSupported: true,
-		MCPServersUrlLabelMap: map[types.TransportType]string{
-			types.TransportTypeStdio:          defaultURLFieldName,
-			types.TransportTypeSSE:            defaultURLFieldName,
-			types.TransportTypeStreamableHTTP: defaultURLFieldName,
-		},
-		SupportsSkills:    true,
-		SkillsGlobalPath:  []string{".roo", skillsDirName},
-		SkillsProjectPath: []string{".roo", skillsDirName},
-	},
 	{
 		ClientType:   Cline,
 		Description:  "VS Code Cline extension",
@@ -423,19 +426,14 @@ var supportedClientIntegrations = []clientAppConfig{
 		SupportsSkills:    true,
 		SkillsGlobalPath:  []string{".copilot", skillsDirName},
 		SkillsProjectPath: []string{".github", skillsDirName},
-		// LLM gateway: patches settings.json (same dir as mcp.json, different file)
-		LLMGatewayMode:     llmgateway.ModeProxy,
-		LLMBinaryName:      "code-insiders",
-		LLMSettingsFile:    "settings.json",
+		// VS Code reads custom LLM provider groups from chatLanguageModels.json.
+		LLMGatewayMode:     llmgateway.ModeVSCode,
+		LLMSettingsFile:    "chatLanguageModels.json",
 		LLMSettingsRelPath: []string{"Code - Insiders", "User"},
 		LLMSettingsPlatformPrefix: map[Platform][]string{
 			PlatformLinux:   {".config"},
 			PlatformDarwin:  {"Library", "Application Support"},
 			PlatformWindows: {"AppData", "Roaming"},
-		},
-		LLMGatewayKeys: []LLMGatewayKeySpec{
-			{JSONPointer: "/github.copilot.advanced.serverUrl", ValueField: "ProxyBaseURL"},
-			{JSONPointer: "/github.copilot.advanced.apiKey", ValueField: "PlaceholderAPIKey"},
 		},
 	},
 	{
@@ -466,19 +464,14 @@ var supportedClientIntegrations = []clientAppConfig{
 		SupportsSkills:    true,
 		SkillsGlobalPath:  []string{".copilot", skillsDirName},
 		SkillsProjectPath: []string{".github", skillsDirName},
-		// LLM gateway: patches settings.json (same dir as mcp.json, different file)
-		LLMGatewayMode:     llmgateway.ModeProxy,
-		LLMBinaryName:      "code",
-		LLMSettingsFile:    "settings.json",
+		// VS Code reads custom LLM provider groups from chatLanguageModels.json.
+		LLMGatewayMode:     llmgateway.ModeVSCode,
+		LLMSettingsFile:    "chatLanguageModels.json",
 		LLMSettingsRelPath: []string{"Code", "User"},
 		LLMSettingsPlatformPrefix: map[Platform][]string{
 			PlatformLinux:   {".config"},
 			PlatformDarwin:  {"Library", "Application Support"},
 			PlatformWindows: {"AppData", "Roaming"},
-		},
-		LLMGatewayKeys: []LLMGatewayKeySpec{
-			{JSONPointer: "/github.copilot.advanced.serverUrl", ValueField: "ProxyBaseURL"},
-			{JSONPointer: "/github.copilot.advanced.apiKey", ValueField: "PlaceholderAPIKey"},
 		},
 	},
 	{
@@ -506,7 +499,6 @@ var supportedClientIntegrations = []clientAppConfig{
 		SkillsProjectPath: []string{".cursor", skillsDirName},
 		// LLM gateway: patches the editor settings.json (different from the MCP mcp.json)
 		LLMGatewayMode:     llmgateway.ModeProxy,
-		LLMBinaryName:      "cursor",
 		LLMSettingsFile:    "settings.json",
 		LLMSettingsRelPath: []string{"Cursor", "User"},
 		LLMSettingsPlatformPrefix: map[Platform][]string{
@@ -555,13 +547,24 @@ var supportedClientIntegrations = []clientAppConfig{
 			// source's preemptive refresh window — together they guarantee the helper
 			// never returns an about-to-expire token.
 			{JSONPointer: "/env/CLAUDE_CODE_API_KEY_HELPER_TTL_MS", ValueField: "ClaudeCodeHelperTTLMillis"},
+			// Populate the /model picker from the gateway's GET /v1/models on each
+			// startup, so models the gateway adds appear without re-running setup.
+			{JSONPointer: "/env/CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", Literal: "1"},
 			// NODE_TLS_REJECT_UNAUTHORIZED is only written when --tls-skip-verify is set.
 			// ClearWhenEmpty ensures it is removed when the flag is later cleared.
 			{JSONPointer: "/env/NODE_TLS_REJECT_UNAUTHORIZED", ValueField: "NodeTLSRejectUnauthorized", ClearWhenEmpty: true},
+			// Current Claude Code versions expose separate controls for the main
+			// conversation and auxiliary requests. ENABLE_PROMPT_CACHING_1H is the
+			// fallback for versions that predate those per-bucket settings.
+			{JSONPointer: "/promptCacheTtl", ValueField: "PromptCacheTTL", ClearWhenEmpty: true},
+			{JSONPointer: "/subagentPromptCacheTtl", ValueField: "PromptCacheTTL", ClearWhenEmpty: true},
+			{JSONPointer: "/env/ENABLE_PROMPT_CACHING_1H", ValueField: "PromptCache1HLegacy", ClearWhenEmpty: true},
 			// Bedrock-compat keys (written only with --bedrock-compat). Bedrock rejects
 			// Claude Code's experimental anthropic-beta headers, so betas are disabled;
 			// the per-tier model IDs pin Bedrock inference-profile IDs. All use
-			// ClearWhenEmpty so a non-Bedrock setup removes any stale keys.
+			// ClearWhenEmpty so a non-Bedrock setup removes the keys a previous
+			// Bedrock setup wrote (ApplyConfig.ClearBedrockKeys); without one they
+			// are left as the user set them.
 			{
 				JSONPointer:    "/env/CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
 				ValueField:     "BedrockDisableExperimentalBetas",
@@ -570,6 +573,7 @@ var supportedClientIntegrations = []clientAppConfig{
 			{JSONPointer: "/env/ANTHROPIC_DEFAULT_HAIKU_MODEL", ValueField: "BedrockHaikuModel", ClearWhenEmpty: true},
 			{JSONPointer: "/env/ANTHROPIC_DEFAULT_OPUS_MODEL", ValueField: "BedrockOpusModel", ClearWhenEmpty: true},
 			{JSONPointer: "/env/ANTHROPIC_DEFAULT_SONNET_MODEL", ValueField: "BedrockSonnetModel", ClearWhenEmpty: true},
+			{JSONPointer: "/env/ANTHROPIC_DEFAULT_FABLE_MODEL", ValueField: "BedrockFableModel", ClearWhenEmpty: true},
 		},
 	},
 	{
@@ -791,21 +795,40 @@ var supportedClientIntegrations = []clientAppConfig{
 		SkillsProjectPath: []string{".kiro", skillsDirName},
 	},
 	{
-		ClientType:                    Antigravity,
-		Description:                   "Google Antigravity IDE",
+		ClientType:  Antigravity,
+		Description: "Google Antigravity (App, IDE, CLI)",
+		// The Antigravity App, IDE, and CLI (agy) all read global MCP servers
+		// from ~/.gemini/config/mcp_config.json. The older
+		// ~/.gemini/antigravity/mcp_config.json location is no longer read.
 		SettingsFile:                  "mcp_config.json",
 		MCPServersPathPrefix:          "/mcpServers",
-		RelPath:                       []string{".gemini", "antigravity"},
+		RelPath:                       []string{".gemini", "config"},
 		Extension:                     JSON,
 		IsTransportTypeFieldSupported: false,
+		// Antigravity only supports Streamable HTTP for remote servers; an SSE
+		// URL written here loads no tools. Skipping unsupported transports is
+		// tracked in https://github.com/stacklok/toolhive/issues/7408.
 		MCPServersUrlLabelMap: map[types.TransportType]string{
 			types.TransportTypeStdio:          "serverUrl",
 			types.TransportTypeSSE:            "serverUrl",
 			types.TransportTypeStreamableHTTP: "serverUrl",
 		},
-		SupportsSkills:    true,
-		SkillsGlobalPath:  []string{".agents", skillsDirName},
+		SupportsSkills: true,
+		// Global skills live beside mcp_config.json and are read by the App,
+		// IDE, and CLI; workspace skills use <project>/.agents/skills.
+		SkillsGlobalPath:  []string{".gemini", "config", skillsDirName},
 		SkillsProjectPath: []string{".agents", skillsDirName},
+		SupportsPlugins:   true,
+		// Antigravity loads drop-in plugin directories from
+		// ~/.gemini/config/plugins/<name> and <project>/.agents/plugins/<name>.
+		PluginsGlobalPath:  []string{".gemini", "config", "plugins"},
+		PluginsProjectPath: []string{".agents", "plugins"},
+		// The project path shares its parent with Codex's marketplace root:
+		// <project>/.agents/plugins/toolhive is the Codex adapter's
+		// marketplace directory (marketplaceName in pkg/plugins/adapters),
+		// holding every Codex plugin. Reserving the name at both scopes keeps
+		// install snapshot/restore and uninstall from ever resolving to it.
+		ReservedPluginNames: []string{"toolhive"},
 	},
 	{
 		ClientType:           Zed,
@@ -1006,6 +1029,84 @@ var supportedClientIntegrations = []clientAppConfig{
 		},
 	},
 	{
+		ClientType:           Qoder,
+		Description:          "Qoder IDE",
+		SettingsFile:         "mcp.json",
+		MCPServersPathPrefix: "/mcpServers",
+		RelPath:              []string{},
+		PlatformPrefix: map[Platform][]string{
+			PlatformDarwin:  {".qoder"},
+			PlatformLinux:   {".qoder"},
+			PlatformWindows: {"AppData", "Roaming", "Qoder", "SharedClientCache"},
+		},
+		Extension:                     JSON,
+		IsTransportTypeFieldSupported: true,
+		SupportedTransportTypesMap: map[types.TransportType]string{
+			types.TransportTypeStdio:          httpTransportLabel,
+			types.TransportTypeSSE:            "sse",
+			types.TransportTypeStreamableHTTP: httpTransportLabel,
+		},
+		MCPServersUrlLabelMap: map[types.TransportType]string{
+			types.TransportTypeStdio:          defaultURLFieldName,
+			types.TransportTypeSSE:            defaultURLFieldName,
+			types.TransportTypeStreamableHTTP: defaultURLFieldName,
+		},
+		SupportsSkills:    true,
+		SkillsGlobalPath:  []string{".qoder", skillsDirName},
+		SkillsProjectPath: []string{".qoder", skillsDirName},
+	},
+	{
+		ClientType:           Pi,
+		Description:          "Pi coding agent",
+		SettingsFile:         "mcp.json",
+		MCPServersPathPrefix: "/mcpServers",
+		RelPath:              []string{".pi", "agent"},
+		Extension:            JSON,
+		// Pi rejects the legacy "sse" type, so SSE is intentionally unmapped
+		// and no type field is written for SSE servers.
+		SupportedTransportTypesMap: map[types.TransportType]string{
+			types.TransportTypeStdio:          httpTransportLabel,
+			types.TransportTypeStreamableHTTP: httpTransportLabel,
+		},
+		IsTransportTypeFieldSupported: true,
+		MCPServersUrlLabelMap: map[types.TransportType]string{
+			types.TransportTypeStdio:          defaultURLFieldName,
+			types.TransportTypeSSE:            defaultURLFieldName,
+			types.TransportTypeStreamableHTTP: defaultURLFieldName,
+		},
+		ConfigDirEnvVar:    "PI_CODING_AGENT_DIR",
+		SupportsSkills:     true,
+		SkillsGlobalPath:   []string{".pi", "agent", skillsDirName},
+		SkillsProjectPath:  []string{".pi", skillsDirName},
+		LLMGatewayMode:     llmgateway.ModePi,
+		LLMBinaryName:      "pi",
+		LLMSettingsFile:    "models.json",
+		LLMSettingsRelPath: []string{".pi", "agent"},
+	},
+	{
+		ClientType:           T3Code,
+		Description:          "T3 Code",
+		SettingsFile:         "settings.json",
+		MCPServersPathPrefix: "/mcpServers",
+		RelPath:              []string{".t3", "userdata"},
+		Extension:            JSON,
+		// T3 Code's settings loader (readMcpServerSnippets) normalizes flat
+		// {"url": "..."} shorthand entries (as documented in docs/user/tools.md)
+		// into its internal {enabled: true, transport: {type: "http", url, headers: []}}
+		// schema. Like Antigravity, T3 Code only supports Streamable HTTP for
+		// remote URL servers; legacy SSE URLs may not load tools depending on
+		// the underlying agent.
+		IsTransportTypeFieldSupported: false,
+		MCPServersUrlLabelMap: map[types.TransportType]string{
+			types.TransportTypeStdio:          defaultURLFieldName,
+			types.TransportTypeSSE:            defaultURLFieldName,
+			types.TransportTypeStreamableHTTP: defaultURLFieldName,
+		},
+		ConfigDirEnvVar:        "T3CODE_HOME",
+		ConfigDirEnvVarSubPath: []string{"userdata"},
+		ValidateServerName:     validateT3CodeServerName,
+	},
+	{
 		// Xcode does not support MCP; it is an LLM-gateway-only entry.
 		// Cast LLMClientApp → ClientApp for internal config storage; the type
 		// distinction matters only for swag enum generation (see LLMClientApp).
@@ -1029,8 +1130,10 @@ var supportedClientIntegrations = []clientAppConfig{
 		// document per saved config plus a _meta.json selector naming the active
 		// one. That document model does not fit JSON-key patching, so this entry
 		// uses LLMGatewayMode "credential-helper" and carries no LLMGatewayKeys —
-		// the dedicated credential-helper writer handles it. LLM-gateway-only (MCP
-		// not wired). Cast LLMClientApp → ClientApp for internal storage.
+		// the dedicated credential-helper writer handles it. LLM-gateway-only for
+		// workload registration; remote MCP servers are added to the same document
+		// by "thv client connector" instead. Cast LLMClientApp → ClientApp for
+		// internal storage.
 		ClientType:     ClientApp(ClaudeDesktop),
 		Description:    "Claude Desktop",
 		LLMGatewayOnly: true,
@@ -1042,6 +1145,7 @@ var supportedClientIntegrations = []clientAppConfig{
 		LLMSettingsPlatformPrefix: map[Platform][]string{
 			PlatformDarwin:  {"Library", "Application Support"},
 			PlatformWindows: {"AppData", "Local"},
+			PlatformLinux:   {".config"},
 		},
 		// Detect via the app's user-data directory, which exists once Claude
 		// Desktop has run — the configLibrary directory above does not exist
@@ -1050,8 +1154,10 @@ var supportedClientIntegrations = []clientAppConfig{
 		LLMDetectPlatformPrefix: map[Platform][]string{
 			PlatformDarwin:  {"Library", "Application Support"},
 			PlatformWindows: {"AppData", "Roaming"},
+			PlatformLinux:   {".config"},
 		},
-		LLMManagedProfileDomain: "com.anthropic.claudefordesktop.plist",
+		LLMManagedProfileDomain:   "com.anthropic.claudefordesktop.plist",
+		LLMManagedSettingsRelPath: []string{"claude-desktop", "managed-settings.json"},
 	},
 }
 
@@ -1079,17 +1185,6 @@ func IsValidClient(clientType string) bool {
 		}
 	}
 	return false
-}
-
-// GetClientDescription returns the description for a given client type.
-// Returns an empty string if the client type is not found.
-func GetClientDescription(clientType ClientApp) string {
-	for _, config := range supportedClientIntegrations {
-		if config.ClientType == clientType {
-			return config.Description
-		}
-	}
-	return ""
 }
 
 // GetClientDeprecation returns the deprecation warning message for a client type
@@ -1231,7 +1326,7 @@ func (cm *ClientManager) CreateClientConfig(clientType ClientApp) (*ConfigFile, 
 	}
 
 	// Build the path to the configuration file
-	path := buildConfigFilePath(clientCfg.SettingsFile, clientCfg.RelPath, clientCfg.PlatformPrefix, []string{cm.homeDir})
+	path := cm.buildMCPConfigPath(clientCfg)
 
 	// Validate that the file does not already exist
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -1286,6 +1381,11 @@ func (cm *ClientManager) Upsert(cf ConfigFile, name string, url string, transpor
 	if cfg == nil {
 		return nil
 	}
+	if cfg.ValidateServerName != nil {
+		if err := cfg.ValidateServerName(name); err != nil {
+			return err
+		}
+	}
 	server := buildMCPServer(url, transportType, cfg)
 	return cf.ConfigUpdater.Upsert(name, server)
 }
@@ -1337,7 +1437,7 @@ func (cm *ClientManager) retrieveConfigFileMetadata(clientType ClientApp) (*Conf
 	}
 
 	// Build the path to the configuration file
-	path := buildConfigFilePath(clientCfg.SettingsFile, clientCfg.RelPath, clientCfg.PlatformPrefix, []string{cm.homeDir})
+	path := cm.buildMCPConfigPath(clientCfg)
 
 	// Validate that the file exists
 	if err := validateConfigFileExists(path); err != nil {
@@ -1391,6 +1491,56 @@ func (cm *ClientManager) retrieveConfigFileMetadata(clientType ClientApp) (*Conf
 	}, nil
 }
 
+// buildMCPConfigPath resolves the absolute path to the client's MCP settings
+// file, honoring cfg.ConfigDirEnvVar when it is set.
+func (cm *ClientManager) buildMCPConfigPath(cfg *clientAppConfig) string {
+	if dir := cm.configDirOverride(cfg); dir != "" {
+		return filepath.Join(dir, cfg.SettingsFile)
+	}
+	return buildConfigFilePath(cfg.SettingsFile, cfg.RelPath, cfg.PlatformPrefix, []string{cm.homeDir})
+}
+
+// configDirOverride returns the absolute directory named by cfg.ConfigDirEnvVar,
+// or "" when the client has no override variable or it is unset.
+func (cm *ClientManager) configDirOverride(cfg *clientAppConfig) string {
+	if cfg.ConfigDirEnvVar == "" {
+		return ""
+	}
+	dir := os.Getenv(cfg.ConfigDirEnvVar)
+	if dir == "" {
+		return ""
+	}
+	dir = expandConfigDirTilde(dir, cm.homeDir, Platform(runtime.GOOS))
+	if !filepath.IsAbs(dir) {
+		if absolute, err := filepath.Abs(dir); err == nil {
+			dir = absolute
+		}
+	}
+	if len(cfg.ConfigDirEnvVarSubPath) > 0 {
+		parts := make([]string, 0, 1+len(cfg.ConfigDirEnvVarSubPath))
+		parts = append(parts, dir)
+		parts = append(parts, cfg.ConfigDirEnvVarSubPath...)
+		dir = filepath.Join(parts...)
+	}
+	return dir
+}
+
+// expandConfigDirTilde expands a leading "~" or "~/" against homeDir.
+// Backslash-separated "~\" is only expanded on Windows so POSIX relative paths
+// starting with "~\" are left untouched.
+func expandConfigDirTilde(dir, homeDir string, goos Platform) string {
+	switch {
+	case dir == "~":
+		return homeDir
+	case strings.HasPrefix(dir, "~/"):
+		return filepath.Join(homeDir, dir[2:])
+	case goos == PlatformWindows && strings.HasPrefix(dir, `~\`):
+		return filepath.Join(homeDir, dir[2:])
+	default:
+		return dir
+	}
+}
+
 func buildConfigFilePath(settingsFile string, relPath []string, platformPrefix map[Platform][]string, path []string) string {
 	if prefix, ok := platformPrefix[Platform(runtime.GOOS)]; ok {
 		path = append(path, prefix...)
@@ -1442,6 +1592,59 @@ func validateConfigFileFormat(cf *ConfigFile) error {
 		_, err = hujson.Parse(data)
 		if err != nil {
 			return fmt.Errorf("failed to parse JSON for file %s: %w", cf.Path, err)
+		}
+	}
+	return nil
+}
+
+const t3CodeMaxServerNameLen = 48
+
+// validateServerNameForClient validates an MCP server name against the client's
+// configured validator (if any) without requiring the client's config file to
+// exist on disk first.
+func validateServerNameForClient(clientType ClientApp, name string) error {
+	for i := range supportedClientIntegrations {
+		if supportedClientIntegrations[i].ClientType == clientType {
+			if supportedClientIntegrations[i].ValidateServerName != nil {
+				return supportedClientIntegrations[i].ValidateServerName(name)
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+// validateT3CodeServerName enforces T3 Code's McpServerName schema
+// (^[a-z][a-z0-9_-]*$, max 48 chars, excluding reserved built-in names).
+// Writing an invalid key into settings.json causes T3 Code to fail decoding
+// the entire settings file and fall back to defaults.
+func validateT3CodeServerName(name string) error {
+	if name == "" {
+		return fmt.Errorf("%w: server name must not be empty", ErrIncompatibleServerName)
+	}
+	if len(name) > t3CodeMaxServerNameLen {
+		return fmt.Errorf(
+			"%w: %q exceeds T3 Code's %d-character server name limit",
+			ErrIncompatibleServerName, name, t3CodeMaxServerNameLen,
+		)
+	}
+	if name == "t3-code" || name == "t3-code-direct" {
+		return fmt.Errorf("%w: %q is reserved for T3 Code", ErrIncompatibleServerName, name)
+	}
+	if name[0] < 'a' || name[0] > 'z' {
+		return fmt.Errorf(
+			"%w: %q must start with a lowercase ASCII letter for T3 Code",
+			ErrIncompatibleServerName, name,
+		)
+	}
+	for _, r := range name[1:] {
+		isLower := r >= 'a' && r <= 'z'
+		isDigit := r >= '0' && r <= '9'
+		if !isLower && !isDigit && r != '-' && r != '_' {
+			return fmt.Errorf(
+				"%w: %q contains character %q not allowed by T3 Code (allowed: a-z, 0-9, -, _)",
+				ErrIncompatibleServerName, name, r,
+			)
 		}
 	}
 	return nil

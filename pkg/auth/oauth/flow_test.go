@@ -1,14 +1,21 @@
 // SPDX-FileCopyrightText: Copyright 2025 Stacklok, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+// Token servers in this file are httptest loopback listeners standing in for an
+// operator-configured IdP (dex, Keycloak in Docker), so cases that expect the
+// exchange to succeed set Config.TokenEndpointTrusted. An untrusted loopback
+// token endpoint is refused at the private-IP dial guard, which is the point of
+// TestHandleCallback_BlocksUntrustedLoopbackTokenEndpoint.
 package oauth
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,6 +28,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
+
+	"github.com/stacklok/toolhive/pkg/networking"
 )
 
 func TestMain(m *testing.M) {
@@ -140,6 +149,48 @@ func TestNewFlow(t *testing.T) {
 			assert.Equal(t, tt.config.Scopes, flow.oauth2Config.Scopes)
 		})
 	}
+}
+
+func TestNewFlow_CallbackPortInUse(t *testing.T) {
+	t.Parallel()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, listener.Close()) })
+	port := listener.Addr().(*net.TCPAddr).Port
+
+	flow, err := NewFlow(&Config{
+		ClientID:                 "test-client",
+		AuthURL:                  "https://example.com/auth",
+		TokenURL:                 "https://example.com/token",
+		CallbackPort:             port,
+		RequireExactCallbackPort: true,
+	})
+
+	require.Error(t, err)
+	assert.Nil(t, flow)
+	var portErr *networking.CallbackPortInUseError
+	require.ErrorAs(t, err, &portErr)
+	assert.Equal(t, port, portErr.Port)
+}
+
+func TestNewFlow_CallbackPortFallback(t *testing.T) {
+	t.Parallel()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, listener.Close()) })
+	port := listener.Addr().(*net.TCPAddr).Port
+
+	flow, err := NewFlow(&Config{
+		ClientID:     "test-client",
+		AuthURL:      "https://example.com/auth",
+		TokenURL:     "https://example.com/token",
+		CallbackPort: port,
+	})
+
+	require.NoError(t, err)
+	assert.NotEqual(t, port, flow.port)
 }
 
 func TestGeneratePKCEParams(t *testing.T) {
@@ -739,6 +790,26 @@ func TestStart(t *testing.T) {
 	}
 }
 
+func TestListenAddrLoopback(t *testing.T) {
+	t.Parallel()
+	config := &Config{
+		ClientID: "test-client",
+		AuthURL:  "https://example.com/auth",
+		TokenURL: "https://example.com/token",
+	}
+
+	flow, err := NewFlow(config)
+	require.NoError(t, err)
+
+	host, port, err := net.SplitHostPort(flow.listenAddr())
+	require.NoError(t, err)
+	assert.Equal(t, fmt.Sprintf("%d", flow.port), port, "listen address should use the flow's callback port")
+
+	ip := net.ParseIP(host)
+	require.NotNil(t, ip, "listen host should be an IP address, got %q", host)
+	assert.True(t, ip.IsLoopback(), "callback listener must bind to a loopback address, got %q", host)
+}
+
 func TestWriteSuccessPage(t *testing.T) {
 	t.Parallel()
 	flow := &Flow{}
@@ -766,6 +837,212 @@ func TestWriteSuccessPage(t *testing.T) {
 
 	// Verify no inline scripts for security
 	assert.NotContains(t, body, "<script>")
+}
+
+// runCallbackExchange drives the callback handler once and returns the
+// exchange outcome, so each case below asserts on what the token server
+// observed rather than on a config flag.
+func runCallbackExchange(t *testing.T, config *Config) error {
+	t.Helper()
+
+	flow, err := NewFlow(config)
+	require.NoError(t, err)
+
+	values := url.Values{"code": {"test-code"}, "state": {flow.state}}
+	tokenChan := make(chan *oauth2.Token, 1)
+	errorChan := make(chan error, 1)
+	flow.handleCallback(tokenChan, errorChan).ServeHTTP(
+		httptest.NewRecorder(),
+		httptest.NewRequest(http.MethodGet, "/callback?"+values.Encode(), nil),
+	)
+
+	select {
+	case callbackErr := <-errorChan:
+		return callbackErr
+	case <-tokenChan:
+		return nil
+	case <-time.After(5 * time.Second):
+		t.Fatal("callback handler produced neither a token nor an error")
+		return nil
+	}
+}
+
+// TestHandleCallback_BlocksUntrustedLoopbackTokenEndpoint pins the SSRF guard on
+// the token exchange (CWE-918): a token endpoint the operator did not name must
+// not be dialed at a loopback address, and a trusted one still must be.
+func TestHandleCallback_BlocksUntrustedLoopbackTokenEndpoint(t *testing.T) {
+	t.Parallel()
+
+	var hits atomic.Int32
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"token","token_type":"Bearer"}`))
+	}))
+	t.Cleanup(tokenServer.Close)
+
+	err := runCallbackExchange(t, &Config{
+		ClientID: "test-client",
+		AuthURL:  "https://example.com/auth",
+		TokenURL: tokenServer.URL,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), networking.ErrPrivateIpAddress)
+	assert.Zero(t, hits.Load(), "untrusted loopback token endpoint must not be reached")
+
+	// The non-regression half: an operator-configured private IdP (dex, or
+	// Keycloak in Docker) must still complete the exchange.
+	require.NoError(t, runCallbackExchange(t, &Config{
+		ClientID:             "test-client",
+		AuthURL:              "https://example.com/auth",
+		TokenURL:             tokenServer.URL,
+		TokenEndpointTrusted: true,
+	}))
+	assert.Equal(t, int32(1), hits.Load(), "trusted loopback token endpoint must be reached")
+}
+
+// TestHandleCallback_TrustedTokenEndpointRefusesCrossHostRedirect pins that
+// trusting an authority does not extend to wherever that authority points next:
+// a 302 off the token endpoint must not be followed to another host.
+func TestHandleCallback_TrustedTokenEndpointRefusesCrossHostRedirect(t *testing.T) {
+	t.Parallel()
+
+	var elsewhereHits atomic.Int32
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		elsewhereHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"leaked","token_type":"Bearer"}`))
+	}))
+	t.Cleanup(elsewhere.Close)
+
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL, http.StatusFound)
+	}))
+	t.Cleanup(tokenServer.Close)
+
+	err := runCallbackExchange(t, &Config{
+		ClientID:             "test-client",
+		AuthURL:              "https://example.com/auth",
+		TokenURL:             tokenServer.URL,
+		TokenEndpointTrusted: true,
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, networking.ErrRedirectRefused)
+	assert.Zero(t, elsewhereHits.Load(), "redirect target must not be reached")
+}
+
+// TestHandleCallback_ValidatesResponseIssuer pins the RFC 9207 mix-up defense:
+// a response that carries this flow's state but names another authorization
+// server in iss must not have its code sent to this flow's token endpoint.
+func TestHandleCallback_ValidatesResponseIssuer(t *testing.T) {
+	t.Parallel()
+
+	const (
+		issuer  = "https://as.example.com"
+		foreign = "https://login.other.example"
+	)
+	tests := []struct {
+		name       string
+		issuer     string
+		requireIss bool
+		// query carries the response parameters besides state; code is added
+		// unless the case is an error response.
+		query       url.Values
+		wantErr     string
+		wantRefused bool // refused by the issuer check, before anything else
+	}{
+		{name: "iss matches", issuer: issuer, query: url.Values{"iss": {issuer}}},
+		{name: "iss matches, required", issuer: issuer, requireIss: true, query: url.Values{"iss": {issuer}}},
+		{name: "iss names another authorization server", issuer: issuer, query: url.Values{"iss": {foreign}},
+			wantErr: `names another issuer than "https://as.example.com"`, wantRefused: true},
+		{name: "iss on another port of the same host", issuer: issuer, query: url.Values{"iss": {issuer + ":8443"}},
+			wantErr: "names another issuer", wantRefused: true},
+		{name: "empty iss", issuer: issuer, query: url.Values{"iss": {""}}, wantErr: "names another issuer", wantRefused: true},
+		{name: "two iss parameters", issuer: issuer, query: url.Values{"iss": {issuer, foreign}},
+			wantErr: "2 iss parameters", wantRefused: true},
+		{name: "iss missing, server advertises it", issuer: issuer, requireIss: true,
+			wantErr: "missing the iss parameter", wantRefused: true},
+		{name: "iss missing, not advertised", issuer: issuer},
+		// Metadata issuer differing from the URL it was discovered at (the
+		// Stripe case) is compared as the issuer, not as the discovery URL.
+		{name: "metadata issuer on another host than its metadata", issuer: "https://marketplace.stripe.com",
+			query: url.Values{"iss": {"https://marketplace.stripe.com"}}},
+		{name: "origin-only issuer with trailing slash", issuer: issuer + "/", query: url.Values{"iss": {issuer}}},
+		{name: "path issuer must match exactly", issuer: issuer + "/tenant", query: url.Values{"iss": {issuer + "/tenant/"}},
+			wantErr: "names another issuer", wantRefused: true},
+		{name: "no expected issuer, operator-pinned endpoints", query: url.Values{"iss": {foreign}}},
+		{name: "error response from another authorization server", issuer: issuer,
+			query:   url.Values{"iss": {foreign}, "error": {"invalid_client"}},
+			wantErr: "names another issuer", wantRefused: true},
+		{name: "error response from this authorization server", issuer: issuer,
+			query:   url.Values{"iss": {issuer}, "error": {"access_denied"}},
+			wantErr: "OAuth error: access_denied"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var hits atomic.Int32
+			tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"token","token_type":"Bearer"}`))
+			}))
+			t.Cleanup(tokenServer.Close)
+
+			flow, err := NewFlow(&Config{
+				ClientID:             "test-client",
+				AuthURL:              "https://as.example.com/authorize",
+				TokenURL:             tokenServer.URL,
+				TokenEndpointTrusted: true,
+				UsePKCE:              true,
+				Issuer:               tt.issuer,
+				RequireIssParameter:  tt.requireIss,
+			})
+			require.NoError(t, err)
+
+			values := url.Values{"state": {flow.state}}
+			for key, vals := range tt.query {
+				values[key] = vals
+			}
+			if !values.Has("error") {
+				values.Set("code", "test-code")
+			}
+			tokenChan := make(chan *oauth2.Token, 1)
+			errorChan := make(chan error, 1)
+			recorder := httptest.NewRecorder()
+			flow.handleCallback(tokenChan, errorChan).ServeHTTP(
+				recorder, httptest.NewRequest(http.MethodGet, "/callback?"+values.Encode(), nil))
+
+			select {
+			case callbackErr := <-errorChan:
+				require.NotEmpty(t, tt.wantErr, "unexpected error: %v", callbackErr)
+				assert.Zero(t, hits.Load(), "the code must not reach the token endpoint")
+				assert.Equal(t, http.StatusBadRequest, recorder.Code)
+				if !tt.wantRefused {
+					assert.Contains(t, callbackErr.Error(), tt.wantErr)
+					return
+				}
+				// The flow fails with the generic error and the cause goes to
+				// the WARN log, so it is reported once.
+				require.ErrorIs(t, callbackErr, errUnexpectedAuthorizationServer)
+				issErr := flow.validateResponseIssuer(values)
+				require.Error(t, issErr)
+				assert.Contains(t, issErr.Error(), tt.wantErr)
+				// The received iss is attacker-controlled and stays out of the log.
+				assert.NotContains(t, issErr.Error(), foreign)
+				// Values from the response stay out of the browser page.
+				assert.Contains(t, recorder.Body.String(), "different authorization server")
+				assert.NotContains(t, recorder.Body.String(), foreign)
+			case <-tokenChan:
+				require.Empty(t, tt.wantErr, "response should have been refused")
+				assert.Equal(t, int32(1), hits.Load())
+			case <-time.After(5 * time.Second):
+				t.Fatal("callback handler produced neither a token nor an error")
+			}
+		})
+	}
 }
 
 func TestHandleCallback_SuccessfulFlow(t *testing.T) {
@@ -807,11 +1084,12 @@ func TestHandleCallback_SuccessfulFlow(t *testing.T) {
 	defer tokenServer.Close()
 
 	config := &Config{
-		ClientID:     "test-client",
-		ClientSecret: "test-secret",
-		AuthURL:      "https://example.com/auth",
-		TokenURL:     tokenServer.URL,
-		UsePKCE:      true,
+		ClientID:             "test-client",
+		ClientSecret:         "test-secret",
+		AuthURL:              "https://example.com/auth",
+		TokenURL:             tokenServer.URL,
+		TokenEndpointTrusted: true,
+		UsePKCE:              true,
 	}
 
 	flow, err := NewFlow(config)
@@ -998,9 +1276,10 @@ func TestTokenRefreshAfterContextCancellation(t *testing.T) {
 	defer tokenServer.Close()
 
 	config := &Config{
-		ClientID: "test-client",
-		AuthURL:  "https://example.com/auth",
-		TokenURL: tokenServer.URL,
+		ClientID:             "test-client",
+		AuthURL:              "https://example.com/auth",
+		TokenURL:             tokenServer.URL,
+		TokenEndpointTrusted: true,
 	}
 
 	flow, err := NewFlow(config)
@@ -1059,10 +1338,11 @@ func TestProcessToken_ResourceTokenSourceSelection(t *testing.T) {
 		defer server.Close()
 
 		config := &Config{
-			ClientID: "test-client",
-			AuthURL:  "https://example.com/auth",
-			TokenURL: server.URL,
-			Resource: "https://api.example.com", // Resource parameter provided
+			ClientID:             "test-client",
+			AuthURL:              "https://example.com/auth",
+			TokenURL:             server.URL,
+			TokenEndpointTrusted: true,
+			Resource:             "https://api.example.com", // Resource parameter provided
 		}
 
 		flow, err := NewFlow(config)
@@ -1116,10 +1396,11 @@ func TestProcessToken_ResourceTokenSourceSelection(t *testing.T) {
 		defer server.Close()
 
 		config := &Config{
-			ClientID: "test-client",
-			AuthURL:  "https://example.com/auth",
-			TokenURL: server.URL,
-			Resource: "", // No resource parameter
+			ClientID:             "test-client",
+			AuthURL:              "https://example.com/auth",
+			TokenURL:             server.URL,
+			TokenEndpointTrusted: true,
+			Resource:             "", // No resource parameter
 		}
 
 		flow, err := NewFlow(config)
@@ -1180,10 +1461,11 @@ func TestProcessToken_ResourceTokenSourceSelection(t *testing.T) {
 				defer server.Close()
 
 				config := &Config{
-					ClientID: "test-client",
-					AuthURL:  "https://example.com/auth",
-					TokenURL: server.URL,
-					Resource: tc.resource,
+					ClientID:             "test-client",
+					AuthURL:              "https://example.com/auth",
+					TokenURL:             server.URL,
+					TokenEndpointTrusted: true,
+					Resource:             tc.resource,
 				}
 
 				flow, err := NewFlow(config)
@@ -1217,10 +1499,11 @@ func TestProcessToken_ResourceTokenSourceSelection(t *testing.T) {
 		t.Parallel()
 
 		config := &Config{
-			ClientID: "test-client",
-			AuthURL:  "https://example.com/auth",
-			TokenURL: "https://example.com/token",
-			Resource: "https://api.example.com",
+			ClientID:             "test-client",
+			AuthURL:              "https://example.com/auth",
+			TokenURL:             "https://example.com/token",
+			TokenEndpointTrusted: true,
+			Resource:             "https://api.example.com",
 		}
 
 		flow, err := NewFlow(config)
@@ -1313,11 +1596,12 @@ func TestAuthStyleInParams_StrictPublicClientServer(t *testing.T) {
 	defer tokenServer.Close()
 
 	config := &Config{
-		ClientID:     "test-public-client",
-		ClientSecret: "", // Public client — no secret
-		AuthURL:      "https://example.com/auth",
-		TokenURL:     tokenServer.URL,
-		UsePKCE:      true,
+		ClientID:             "test-public-client",
+		ClientSecret:         "", // Public client — no secret
+		AuthURL:              "https://example.com/auth",
+		TokenURL:             tokenServer.URL,
+		TokenEndpointTrusted: true,
+		UsePKCE:              true,
 	}
 
 	flow, err := NewFlow(config)
@@ -1361,4 +1645,75 @@ func TestAuthStyleInParams_StrictPublicClientServer(t *testing.T) {
 	assert.Equal(t, int32(1), requestCount.Load(),
 		"strict server should receive exactly one request when AuthStyleInParams is used; "+
 			"multiple requests indicate AuthStyleAutoDetect is trying Basic Auth first")
+}
+
+func TestStartRejectsInvalidAuthorizationURL(t *testing.T) {
+	t.Parallel()
+
+	for _, skipBrowser := range []bool{false, true} {
+		t.Run(fmt.Sprintf("skipBrowser=%t", skipBrowser), func(t *testing.T) {
+			t.Parallel()
+
+			flow, err := NewFlow(&Config{
+				ClientID: "test-client",
+				AuthURL:  "ftp://localhost/authorize",
+				TokenURL: "https://example.com/token",
+			})
+			require.NoError(t, err)
+
+			var output bytes.Buffer
+			var opened []string
+			flow.output = &output
+			flow.openBrowser = func(rawURL string) error {
+				opened = append(opened, rawURL)
+				return nil
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel() // Return promptly even if a regression lets the flow reach the callback wait.
+			result, err := flow.Start(ctx, skipBrowser)
+			assert.ErrorContains(t, err, "invalid authorization URL")
+			assert.Nil(t, result)
+			assert.Empty(t, opened)
+			assert.Empty(t, output.String())
+		})
+	}
+}
+
+func TestValidateBrowserURL(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		rawURL      string
+		expectError bool
+	}{
+		{name: "https URL", rawURL: "https://idp.example.com/auth", expectError: false},
+		{name: "http localhost", rawURL: "http://localhost:8080/auth", expectError: false},
+		{name: "http IPv4 loopback", rawURL: "http://127.0.0.1:8080/auth", expectError: false},
+		{name: "http IPv6 loopback", rawURL: "http://[::1]:8080/auth", expectError: false},
+		{name: "http remote host", rawURL: "http://idp.example.com/auth", expectError: false},
+		{name: "HTTPS without a host", rawURL: "https:///authorize", expectError: true},
+		{name: "HTTPS with a port but no hostname", rawURL: "https://:443/authorize", expectError: true},
+		{name: "unsupported scheme on loopback", rawURL: "ftp://localhost/authorize", expectError: true},
+		{name: "javascript URL on loopback", rawURL: "javascript://localhost/", expectError: true},
+		{name: "javascript URL with encoded newline on loopback", rawURL: "javascript://localhost/%0aalert(1)", expectError: true},
+		{name: "file URL", rawURL: "file://localhost/unused", expectError: true},
+		{name: "file URL with an absolute path", rawURL: "file://localhost/etc/passwd", expectError: true},
+		{name: "malformed URL", rawURL: "https://[invalid/authorize", expectError: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := validateBrowserURL(tt.rawURL + "?state=example-state")
+			if tt.expectError {
+				require.Error(t, err)
+				assert.NotContains(t, err.Error(), "example-state")
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
 }

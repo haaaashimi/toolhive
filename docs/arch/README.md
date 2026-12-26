@@ -26,7 +26,7 @@ Welcome to the ToolHive architecture documentation. This directory contains comp
 ### Detailed Component Documentation
 
 1. **[Core Concepts](02-core-concepts.md)**
-   - Nouns: Workloads, Transports, Proxy, Middleware, RunConfig, Permissions, Groups, Registry, Sessions
+   - Nouns: Workloads, Transports, Proxy, Middleware, RunConfig, Permissions, Groups, Registry, Sessions, Skills, AI-tool Plugins
    - Verbs: Deploy, Proxy, Attach, Parse, Filter, Authorize, Audit, Export, Import, Monitor
    - Terminology quick reference
 
@@ -77,11 +77,14 @@ Welcome to the ToolHive architecture documentation. This directory contains comp
    - Composite tool workflows
 
 9. **[Auth Server Storage Architecture](11-auth-server-storage.md)**
-   - Storage interface design (fosite + ToolHive extensions)
+   - Storage interface design (`authelia.com/provider/oauth2` + ToolHive extensions)
    - Memory and Redis Sentinel backends
    - Multi-tenancy via key prefixes
    - Atomic operations with Lua scripts
    - Configuration and security model
+   - Upstream subject identifiers (RFC 9493 `sub_id`) in access tokens
+   - Access token type (`typ`: `JWT` or `at+jwt`) in JWT access tokens
+   - User-keyed upstream token storage (embedder option) and the refresh guard under it
 
 10. **[Skills System](12-skills-system.md)**
     - Agent Skills lifecycle (discover, build, publish, install)
@@ -114,11 +117,48 @@ Welcome to the ToolHive architecture documentation. This directory contains comp
     - Guidance for downstream embedders on pinning and upgrading
 
 14. **[Plugins System](14-plugins-system.md)**
-    - Plugin manifest format (`.claude-plugin/plugin.json`) and OCI artifact layout
-    - Install dispatch (git → OCI → registry name) and the per-plugin lock
-    - `MaterializationAdapter` seam: Claude Code (pure FS) vs Codex (FS + TOML)
-    - Component inventory and per-client dropped-component warnings
-    - Name/repo consistency check, extraction safety, TOML mutation under file lock
+    - AI-tool plugin lifecycle (discover, build, push, install, sync, upgrade)
+    - Client materialization: Claude Code settings and Codex marketplace files
+    - Project lock-file trust, including keyless and pinned public-key verification
+    - Complete component inventory and boundaries with MCP workloads
+
+15. **[Envoy Network Proxy](15-envoy-network-proxy.md)**
+    - Experimental Envoy backend (`TOOLHIVE_NETWORK_PROXY=envoy`) replacing two Squid containers with one
+    - Egress forward proxy and ingress reverse proxy as separate listeners in a single process
+    - L7 `:authority`-based RBAC allow/deny and `dstdomain` parity (incl. Docker-gateway blocking)
+    - Dynamic forward proxy with per-request DNS and native HTTPS CONNECT tunnelling
+    - Squid-vs-Envoy comparison and known limitations (`AllowPort` gap, V4_ONLY DNS, deny-all on empty profile)
+
+16. **[vMCP Multi Round-Trip Requests (MRTR)](16-vmcp-mrtr.md)**
+    - MRTR (SEP-2322) design for the Modern (2026-07-28) elicitation/sampling path through vMCP
+    - The four client×backend bridge cells: stateless Modern↔Modern pass-through, in-request Legacy-client bridge
+    - Per-request capability mirroring and verbatim `requestState` relay
+    - Composite-workflow suspend/resume as the sole durable-state trigger (RFC-0083 D5 handles, owner binding, TTL)
+    - Sampling's deprecated-pass-through-only disposition (SEP-2577) and the go-sdk/mcpcompat gap list
+
+17. **[External Subject-Token Exchange and JWT-bearer Grants](17-token-exchange-delegation.md)**
+    - `trustedIssuers`: accepting subject tokens from an external OIDC issuer during RFC 8693 token exchange
+    - RFC 7523 JWT-bearer assertions, audience configuration, and replay protection
+    - Confused-deputy trust model and the `may_act` / allowlist consent signals
+    - Accepted limitations: client-set equivalence, disjoint subject namespaces, partial provenance
+    - Minting ID-JAGs from exchange grants: roles and conformance, request and error contract, target configuration, claims, redeemer guidance, known gaps
+    - Operational gotchas: audience/scope binding, discovery redirects, JWKS caching, diagnostics
+    - RFC 9396 `authorization_details`: Go-only type registry; validation and echo on token exchange; the signed ID-JAG claim processed at redemption, granted whole entries copied into the token and the response, the redemption parameter refused
+
+18. **[SPIFFE Association Declarations](18-spiffe-association-declarations.md)**
+    - SPIFFE client authentication is enforced for trust domains with a `file` bundle source; `bundle_endpoint` and `workload_api` fail validation, and why
+    - JWT-SVID and X.509-SVID client authentication (fail closed, certificate leaf profile, no fallback) and the short JWT-SVID lifetime the issuer must use
+    - Per-association `grant_types` (`grantTypes` in the CRD): `client_credentials`, token exchange, or both, with the `client_credentials` request rules (exact `resource`, no `audience`, no refresh token) and the token lifetime and revocation limits
+    - RFC 8693 delegation for SPIFFE clients: `act.sub` identifies the authenticated SPIFFE caller, an optional `actor_token` can only confirm that identity, and self-exchange adds no hop
+    - Supported SPIRE topology, fail-closed policy validation, durable static-client reservation, how to diagnose failed authentication, and known gaps
+    - RFC 8705 `mtls_endpoint_aliases` metadata is out of scope
+
+19. **[Auth Server TLS Listener](19-auth-server-tls-listener.md)**
+    - Dedicated TLS listener on fixed port 8443 for the embedded authorization server
+    - Enables SPIFFE X.509-SVID client authentication without moving MCP traffic, `/health`, or metrics to HTTPS
+    - Additive: the plain MCP port keeps serving all auth server routes
+    - Owned by `EmbeddedAuthServer`, used by the proxy runner and `vmcp serve`; operator ports, drift detection, and certificate rotation via projected volume
+    - Alternatives considered, issuer rules, exposure options, debugging, and known limitations
 
 ### Existing Documentation
 
@@ -165,9 +205,9 @@ graph TB
         AuthStorage[11: Auth Server Storage<br/>Memory & Redis backends]
     end
 
-    subgraph "Agent Skills"
-        Skills[12: Skills System<br/>Build, publish, install]
-        Plugins[14: Plugins System<br/>MaterializationAdapter]
+    subgraph "AI Extensions"
+        Skills[12: Skills System<br/>Single instruction components]
+        Plugins[14: Plugins System<br/>Multi-component AI-tool bundles]
     end
 
     %% Navigation paths
@@ -216,6 +256,7 @@ graph TB
     style vMCP fill:#e0f2f1,stroke:#004d40,stroke-width:2px
     style AuthStorage fill:#e0f2f1,stroke:#004d40,stroke-width:2px
     style Skills fill:#e8eaf6,stroke:#283593,stroke-width:2px
+    style Plugins fill:#e8eaf6,stroke:#283593,stroke-width:2px
 ```
 
 **Color Legend:**
@@ -225,7 +266,7 @@ graph TB
 - 🟠 **Orange (Configuration & Security)**: Security model and configuration management
 - 🔴 **Pink (Distribution & Organization)**: How servers are cataloged and organized
 - 🟦 **Teal (Runtime Management)**: Lifecycle and cluster management
-- 🔷 **Indigo (Agent Skills)**: Skills lifecycle and distribution system
+- 🔷 **Indigo (AI Extensions)**: Skill and AI-tool plugin lifecycle and distribution
 
 **Navigation Paths:**
 - **For first-time readers**: Follow the arrows from Overview → Concepts → your area of interest

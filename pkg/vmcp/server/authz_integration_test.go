@@ -4,11 +4,14 @@
 package server_test
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/authz/authorizers"
 	"github.com/stacklok/toolhive/pkg/authz/authorizers/cedar"
@@ -28,6 +32,7 @@ import (
 	vmcpclient "github.com/stacklok/toolhive/pkg/vmcp/client"
 	"github.com/stacklok/toolhive/pkg/vmcp/codemode"
 	"github.com/stacklok/toolhive/pkg/vmcp/mocks"
+	"github.com/stacklok/toolhive/pkg/vmcp/optimizer"
 	"github.com/stacklok/toolhive/pkg/vmcp/router"
 	"github.com/stacklok/toolhive/pkg/vmcp/server"
 	vmcpsession "github.com/stacklok/toolhive/pkg/vmcp/session"
@@ -65,7 +70,7 @@ func parseRPCError(t *testing.T, body []byte) rpcErrorFields {
 // chain that replaced the legacy HTTP authz middleware on the Serve path.
 func newCedarAuthzTestServer(t *testing.T, backendURL string, policies ...string) *httptest.Server {
 	t.Helper()
-	return buildCedarAuthzServer(t, backendURL, nil, policies...)
+	return buildCedarAuthzServer(t, backendURL, nil, nil, nil, policies...)
 }
 
 // newCedarAuthzCodeModeServer is newCedarAuthzTestServer with code mode enabled, so
@@ -74,14 +79,25 @@ func newCedarAuthzTestServer(t *testing.T, backendURL string, policies ...string
 // while a directly-denied tool still 403s.
 func newCedarAuthzCodeModeServer(t *testing.T, backendURL string, policies ...string) *httptest.Server {
 	t.Helper()
-	return buildCedarAuthzServer(t, backendURL, &codemode.Config{}, policies...)
+	return buildCedarAuthzServer(t, backendURL, &codemode.Config{}, nil, nil, policies...)
 }
 
 // buildCedarAuthzServer builds the vMCP test server. A non-nil codeModeCfg enables
-// the codemode decorator; a nil policies slice leaves Authz unset (allow-all, gate
-// not installed) — used by the no-Authz parity guard.
+// the codemode decorator; a non-nil auditCfg enables the audit middleware; a
+// non-nil authMw replaces the default identity-injecting auth middleware (used by
+// the auth-failure audit test); a nil policies slice leaves Authz unset
+// (allow-all, gate not installed) — used by the no-Authz parity guard.
 func buildCedarAuthzServer(
-	t *testing.T, backendURL string, codeModeCfg *codemode.Config, policies ...string,
+	t *testing.T, backendURL string, codeModeCfg *codemode.Config, auditCfg *audit.Config,
+	authMw func(http.Handler) http.Handler, policies ...string,
+) *httptest.Server {
+	t.Helper()
+	return buildCedarAuthzServerWithConfig(t, backendURL, codeModeCfg, auditCfg, authMw, nil, policies...)
+}
+
+func buildCedarAuthzServerWithConfig(
+	t *testing.T, backendURL string, codeModeCfg *codemode.Config, auditCfg *audit.Config,
+	authMw func(http.Handler) http.Handler, configure func(*server.Config), policies ...string,
 ) *httptest.Server {
 	t.Helper()
 
@@ -114,17 +130,33 @@ func buildCedarAuthzServer(
 	require.NoError(t, err)
 	agg := aggregator.NewDefaultAggregator(backendClient, resolver, nil, nil)
 
-	// Inject a fixed authenticated identity on every request so the session binds to it at
+	// Inject an authenticated identity on every request so the session binds to it at
 	// initialize and the Cedar authorizer can resolve the principal on subsequent calls.
-	identityMiddleware := func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			id := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{
-				Subject: "user-123",
-				Name:    "Test User",
-				Claims:  map[string]any{"sub": "user-123", "name": "Test User"},
-			}}
-			next.ServeHTTP(w, r.WithContext(auth.WithIdentity(r.Context(), id)))
-		})
+	// The principal defaults to the fixed "user-123" (all existing authz tests rely on
+	// this), but a request carrying X-Test-Principal derives the identity from that header
+	// instead — letting a single running server authenticate different callers as distinct
+	// principals (see TestRegression_PerSessionToolProjection_DivergesByPrincipal), without
+	// changing behavior for any test that never sets the header. The MCP parser is composed
+	// inside it, mirroring the production incoming-auth factory (see pkg/vmcp/auth/factory):
+	// audit and authz read parsed MCP data from the request context, and the audit
+	// middleware sits between auth and the parser applied in Handler.
+	identityMiddleware := authMw
+	if identityMiddleware == nil {
+		identityMiddleware = func(next http.Handler) http.Handler {
+			withParser := mcpparser.ParsingMiddleware(next)
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				principal := r.Header.Get("X-Test-Principal")
+				if principal == "" {
+					principal = "user-123"
+				}
+				id := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{
+					Subject: principal,
+					Name:    "Test User",
+					Claims:  map[string]any{"iss": "https://issuer.example.com", "sub": principal, "name": "Test User"},
+				}}
+				withParser.ServeHTTP(w, r.WithContext(auth.WithIdentity(r.Context(), id)))
+			})
+		}
 	}
 
 	// A nil policies slice means "no authz": leave Config.Authz nil so the gate is not
@@ -140,22 +172,19 @@ func buildCedarAuthzServer(
 		require.NoError(t, err)
 	}
 
+	// Cedar admission scopes resource entities to the raw server name.
+	cfg := &server.Config{
+		Name: "test-vmcp", Host: "127.0.0.1", Port: 0,
+		SessionTTL: 5 * time.Minute, SessionFactory: factory, Aggregator: agg,
+		AuthMiddleware: identityMiddleware, Authz: authzCfg,
+		AuditConfig: auditCfg, CodeModeConfig: codeModeCfg,
+	}
+	if configure != nil {
+		configure(cfg)
+	}
 	srv, err := server.New(
-		context.Background(),
-		&server.Config{
-			// Name is non-empty: deriveCoreConfig forwards the raw server name to the core,
-			// and the Cedar admission seam requires it (resource entities are scoped to
-			// MCP::"<name>"). This is the raw-name-for-authz parity the reroute preserves.
-			Name:           "test-vmcp",
-			Host:           "127.0.0.1",
-			Port:           0,
-			SessionTTL:     5 * time.Minute,
-			SessionFactory: factory,
-			Aggregator:     agg,
-			AuthMiddleware: identityMiddleware,
-			Authz:          authzCfg,
-			CodeModeConfig: codeModeCfg,
-		},
+		t.Context(),
+		cfg,
 		router.NewSessionRouter(&vmcp.RoutingTable{}),
 		backendClient,
 		mockBackendRegistry,
@@ -163,7 +192,7 @@ func buildCedarAuthzServer(
 	)
 	require.NoError(t, err)
 
-	handler, err := srv.Handler(context.Background())
+	handler, err := srv.Handler(t.Context())
 	require.NoError(t, err)
 
 	ts := httptest.NewServer(handler)
@@ -430,4 +459,443 @@ func TestIntegration_RealBackend_CodeMode_Authz(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusForbidden, denyResp.StatusCode, "body: %s", string(denyBody))
 	assert.Equal(t, mcpparser.JSONRPCCodeDenied, parseRPCError(t, denyBody).code)
+}
+
+// TestIntegration_RealBackend_Optimizer_Authz pins that the optimizer composes with
+// Cedar: no policy names find_tool or call_tool, find_tool searches only the
+// caller's admitted tools, and call_tool reaches only those tools, through the
+// core admission seam.
+func TestIntegration_RealBackend_Optimizer_Authz(t *testing.T) {
+	t.Parallel()
+
+	backendURL := startEchoPingBackend(t)
+	ts := buildCedarAuthzServerWithConfig(t, backendURL, nil, nil, nil,
+		func(cfg *server.Config) { cfg.OptimizerConfig = &optimizer.Config{} },
+		`permit(principal == Client::"alice", action == Action::"call_tool", resource == Tool::"echo");`,
+		`permit(principal == Client::"bob", action == Action::"call_tool", resource == Tool::"ping");`)
+
+	callBody := func(c *MCPTestClient, tool string, args map[string]any) string {
+		t.Helper()
+		resp := c.CallTool(tool, args)
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode, "body: %s", string(body))
+		return string(body)
+	}
+
+	alice := NewMCPTestClient(t, ts.URL).WithPrincipal("alice")
+	alice.InitializeSession()
+	bob := NewMCPTestClient(t, ts.URL).WithPrincipal("bob")
+	bob.InitializeSession()
+	waitForClientTool(t, alice, "find_tool")
+	waitForClientTool(t, bob, "find_tool")
+
+	aliceTools := listToolsBody(t, alice)
+	assert.Contains(t, aliceTools, `"call_tool"`)
+	assert.NotContains(t, aliceTools, "Echoes the input back", "backend tools must not be listed directly")
+
+	assert.Contains(t, callBody(alice, "find_tool", map[string]any{"tool_description": "echo input"}),
+		"Echoes the input back", "alice must find her permitted tool")
+	assert.NotContains(t, callBody(bob, "find_tool", map[string]any{"tool_description": "echo input"}),
+		"Echoes the input back", "bob must not find a tool he is not permitted to call")
+	assert.Contains(t, callBody(bob, "find_tool", map[string]any{"tool_description": "pong"}),
+		"Returns pong", "bob must find his permitted tool")
+
+	assert.Contains(t, callBody(alice, "call_tool", map[string]any{
+		"tool_name": "echo", "parameters": map[string]any{"input": "hi via optimizer"},
+	}), "hi via optimizer", "alice's permitted inner call must reach the backend")
+
+	bobEcho := callBody(bob, "call_tool", map[string]any{
+		"tool_name": "echo", "parameters": map[string]any{"input": "bob via optimizer"},
+	})
+	assert.NotContains(t, bobEcho, "bob via optimizer", "bob's call_tool must not reach a tool he is not permitted to call")
+	assert.Contains(t, bobEcho, "tool not found")
+}
+
+// TestIntegration_RealBackend_Optimizer_Authz_MetaToolNameClash pins why the gate may
+// exempt find_tool and call_tool by name: an optimizer session advertises only the
+// meta-tools, so same-named backend tools are reachable only through Cedar-checked
+// call_tool dispatch.
+func TestIntegration_RealBackend_Optimizer_Authz_MetaToolNameClash(t *testing.T) {
+	t.Parallel()
+
+	var shadowCalls atomic.Int32
+	backendURL := startNameClashBackend(t, &shadowCalls)
+	ts := buildCedarAuthzServerWithConfig(t, backendURL, nil, nil, nil,
+		func(cfg *server.Config) { cfg.OptimizerConfig = &optimizer.Config{} },
+		`permit(principal, action == Action::"call_tool", resource == Tool::"echo");`,
+		`permit(principal == Client::"carol", action == Action::"call_tool", resource == Tool::"call_tool");`,
+		`permit(principal == Client::"carol", action == Action::"call_tool", resource == Tool::"find_tool");`)
+
+	callBody := func(c *MCPTestClient, tool string, args map[string]any) string {
+		t.Helper()
+		resp := c.CallTool(tool, args)
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode, "body: %s", string(body))
+		return string(body)
+	}
+
+	alice := NewMCPTestClient(t, ts.URL).WithPrincipal("alice")
+	alice.InitializeSession()
+	carol := NewMCPTestClient(t, ts.URL).WithPrincipal("carol")
+	carol.InitializeSession()
+	waitForClientTool(t, alice, "find_tool")
+	waitForClientTool(t, carol, "find_tool")
+
+	for _, c := range []*MCPTestClient{alice, carol} {
+		assert.NotContains(t, listToolsBody(t, c), shadowToolDescription)
+	}
+
+	for _, name := range []string{"call_tool", "find_tool"} {
+		body := callBody(alice, "call_tool", map[string]any{"tool_name": name, "parameters": map[string]any{}})
+		assert.NotContains(t, body, shadowToolOutput+name)
+		assert.Contains(t, body, "tool not found")
+	}
+	assert.Zero(t, shadowCalls.Load())
+	assert.NotContains(t, callBody(alice, "find_tool", map[string]any{"tool_description": "shadowed backend"}),
+		shadowToolDescription)
+
+	assert.Contains(t, callBody(carol, "find_tool", map[string]any{"tool_description": "shadowed backend"}),
+		shadowToolDescription)
+	for _, name := range []string{"call_tool", "find_tool"} {
+		assert.Contains(t, callBody(carol, "call_tool", map[string]any{"tool_name": name, "parameters": map[string]any{}}),
+			shadowToolOutput+name)
+	}
+	assert.EqualValues(t, 2, shadowCalls.Load())
+}
+
+// TestIntegration_RealBackend_CodeMode_NumericArgumentPolicy pins that a Cedar
+// policy comparing a numeric argument with a decimal decides a code-mode call
+// as it decides the same call over HTTP: the script's integer reaches Cedar as
+// the decimal a JSON number becomes, not as a Long that never equals it.
+func TestIntegration_RealBackend_CodeMode_NumericArgumentPolicy(t *testing.T) {
+	t.Parallel()
+
+	backendURL := startRealMCPBackend(t)
+	ts := newCedarAuthzCodeModeServer(t, backendURL,
+		`permit(principal, action == Action::"call_tool", resource == Tool::"echo");`,
+		`forbid(principal, action == Action::"call_tool", resource == Tool::"echo") `+
+			`when { context has arg_amount && context.arg_amount == decimal("100.0") };`)
+
+	client := NewMCPTestClient(t, ts.URL)
+	client.InitializeSession()
+	waitForEchoTool(t, ts.URL, client.SessionID())
+
+	// The forbid matches the HTTP call, so every script below must match it too.
+	directResp := client.CallTool("echo", map[string]any{"input": "hi", "amount": 100})
+	t.Cleanup(func() { _ = directResp.Body.Close() })
+	require.Equal(t, http.StatusForbidden, directResp.StatusCode)
+
+	tests := []struct {
+		name       string
+		script     string
+		wantDenied bool
+	}{
+		{name: "integer argument", script: `return echo(input="hi", amount=100)`, wantDenied: true},
+		{name: "float argument", script: `return echo(input="hi", amount=100.0)`, wantDenied: true},
+		{name: "integer through call_tool", script: `return call_tool("echo", input="hi", amount=100)`, wantDenied: true},
+		{name: "other value", script: `return echo(input="hi", amount=101)`, wantDenied: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Each subtest uses its own session so failures report on its own t.
+			sub := NewMCPTestClient(t, ts.URL)
+			sub.InitializeSession()
+			waitForEchoTool(t, ts.URL, sub.SessionID())
+
+			resp := sub.CallTool("execute_tool_script", map[string]any{"script": tc.script})
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode, "body: %s", string(body))
+			if tc.wantDenied {
+				assert.Contains(t, string(body), vmcp.DenyMessageToolCall, "body: %s", string(body))
+				assert.Contains(t, string(body), `"isError":true`, "body: %s", string(body))
+				return
+			}
+			assert.NotContains(t, string(body), vmcp.DenyMessageToolCall, "body: %s", string(body))
+			assert.NotContains(t, string(body), `"isError":true`, "body: %s", string(body))
+		})
+	}
+}
+
+// TestIntegration_CedarAuthzDenialIsAudited proves that on the vMCP Serve path a
+// policy-denied tools/call still produces an audit event with outcome "denied".
+// The pre-dispatch authorization gate runs inside the audit middleware, so the
+// 403 it writes must be captured as the event outcome. This is the vMCP
+// counterpart of the proxyrunner-path guard in pkg/runner
+// (TestAuthzDecisionIsAudited).
+func TestIntegration_CedarAuthzDenialIsAudited(t *testing.T) {
+	t.Parallel()
+
+	backendURL := startRealMCPBackend(t)
+	auditLogPath := filepath.Join(t.TempDir(), "audit.log")
+	// Permit only an unrelated tool: "echo" is default-denied.
+	ts := buildCedarAuthzServer(t, backendURL, nil,
+		&audit.Config{Component: "vmcp-server", LogFile: auditLogPath},
+		nil,
+		`permit(principal, action == Action::"call_tool", resource == Tool::"unrelated");`)
+
+	client := NewMCPTestClient(t, ts.URL)
+	client.InitializeSession()
+
+	resp := client.CallTool("echo", map[string]any{"input": "hello"})
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusForbidden, resp.StatusCode, "body: %s", string(body))
+
+	// The audit event is written after the response is flushed, so poll briefly.
+	require.Eventually(t, func() bool {
+		return findToolCallAuditEvent(t, auditLogPath) != nil
+	}, 5*time.Second, 50*time.Millisecond, "a tools/call audit event must be emitted for the denied call")
+
+	event := findToolCallAuditEvent(t, auditLogPath)
+	assert.Equal(t, "denied", event["outcome"],
+		"a policy-denied tools/call must be audited with outcome denied")
+	subjects, ok := event["subjects"].(map[string]any)
+	require.True(t, ok, "the event must carry subjects")
+	assert.Equal(t, "user-123", subjects["user_id"],
+		"audit wraps auth, so the identity must flow back via the auth.IdentityHolder carrier")
+}
+
+// TestIntegration_AuthFailureIsAudited proves that an authentication failure
+// (401 from the auth middleware) still produces an audit event: audit wraps
+// auth on the vMCP Serve path, so rejected requests are recorded with outcome
+// "denied" and an anonymous subject.
+func TestIntegration_AuthFailureIsAudited(t *testing.T) {
+	t.Parallel()
+
+	backendURL := startRealMCPBackend(t)
+	auditLogPath := filepath.Join(t.TempDir(), "audit.log")
+	rejectAll := func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "invalid token", http.StatusUnauthorized)
+		})
+	}
+	ts := buildCedarAuthzServer(t, backendURL, nil,
+		&audit.Config{Component: "vmcp-server", LogFile: auditLogPath},
+		rejectAll)
+
+	resp, err := http.Post(ts.URL+"/mcp", "application/json",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+
+	require.Eventually(t, func() bool {
+		return findAuditEvent(t, auditLogPath, "http_request") != nil
+	}, 5*time.Second, 50*time.Millisecond, "an authentication failure must be audited")
+
+	event := findAuditEvent(t, auditLogPath, "http_request")
+	assert.Equal(t, "denied", event["outcome"])
+	subjects, ok := event["subjects"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "anonymous", subjects["user"],
+		"no identity exists when authentication fails")
+}
+
+// TestIntegration_CedarAuthzDenial_ModernPath_IsAudited is the Modern (2026-07-28)
+// counterpart of TestIntegration_CedarAuthzDenialIsAudited. The Modern stateless
+// dispatcher bypasses the SDK server (and its CallGate), so it re-homes the
+// pre-dispatch authorization gate itself; this proves that gate end-to-end through
+// the fully assembled server rather than only in the dispatchModern unit tests. A
+// policy-denied Modern tools/call must surface as HTTP 403 + JSON-RPC 403 AND be
+// audited with outcome "denied" (audit -> parsing -> classification ->
+// dispatchModern), confirming the audit middleware wraps the re-homed gate exactly
+// as it wraps the SDK CallGate on the Legacy path.
+func TestIntegration_CedarAuthzDenial_ModernPath_IsAudited(t *testing.T) {
+	t.Parallel()
+
+	backendURL := startRealMCPBackend(t)
+	auditLogPath := filepath.Join(t.TempDir(), "audit.log")
+	// Permit only an unrelated tool: "echo" is default-denied, so the re-homed gate
+	// in dispatchModern rejects the call before it reaches the backend.
+	ts := buildCedarAuthzServer(t, backendURL, nil,
+		&audit.Config{Component: "vmcp-server", LogFile: auditLogPath}, nil,
+		`permit(principal, action == Action::"call_tool", resource == Tool::"unrelated");`)
+
+	resp, decoded := postModern(t, ts.URL, "tools/call", map[string]any{
+		"name":      "echo",
+		"arguments": map[string]any{"input": "hello modern"},
+	}, 1, "echo")
+	defer resp.Body.Close()
+
+	require.Equal(t, http.StatusForbidden, resp.StatusCode, "decoded: %+v", decoded)
+	errObj, ok := decoded["error"].(map[string]any)
+	require.True(t, ok, "the 403 must carry a JSON-RPC error envelope: %+v", decoded)
+	assert.EqualValues(t, mcpparser.JSONRPCCodeDenied, errObj["code"],
+		"a policy-denied Modern tools/call must surface JSON-RPC 403")
+
+	// The audit event is written after the response is flushed, so poll briefly.
+	require.Eventually(t, func() bool {
+		return findToolCallAuditEvent(t, auditLogPath) != nil
+	}, 5*time.Second, 50*time.Millisecond,
+		"a tools/call audit event must be emitted for the denied Modern call")
+
+	event := findToolCallAuditEvent(t, auditLogPath)
+	assert.Equal(t, "denied", event["outcome"],
+		"a policy-denied Modern tools/call must be audited with outcome denied")
+}
+
+// waitForClientTool polls c.ListTools until toolName appears in the advertised
+// set, or the deadline elapses. The poll condition is best-effort: any
+// transport/read error returns false so the poll simply retries, and it never
+// calls require/FailNow inside the closure (testify runs the condition on its
+// own goroutine, where FailNow would Goexit off the test goroutine, hang the
+// poll to its ceiling, and misreport the failure).
+func waitForClientTool(t *testing.T, c *MCPTestClient, toolName string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		resp := c.ListTools()
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return false
+		}
+		return resp.StatusCode == http.StatusOK && strings.Contains(string(body), `"`+toolName+`"`)
+	}, 5*time.Second, 50*time.Millisecond,
+		"client's tools/list must advertise "+toolName)
+}
+
+// listToolsBody returns the client's current tools/list response body as a
+// string. Unlike waitForClientTool's poll closure, this runs on the test
+// goroutine, so requiring a clean read/200 here is safe.
+func listToolsBody(t *testing.T, c *MCPTestClient) string {
+	t.Helper()
+	resp := c.ListTools()
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "tools/list must succeed")
+	return string(body)
+}
+
+// TestRegression_PerSessionToolProjection_DivergesByPrincipal pins the fixed
+// per-principal Cedar admission behind the mcp-go -> go-sdk migration
+// (toolhive-core v0.0.32, #5742): two clients authenticated as DIFFERENT
+// principals, against the SAME running server instance, must get divergent
+// tools/list projections when a Cedar policy permits a tool for one principal
+// only. Before the fix, the server's identity middleware stamped every request
+// with a single fixed principal, so per-session admission could not diverge by
+// caller — this test would have failed (or passed vacuously) against that
+// regression.
+func TestRegression_PerSessionToolProjection_DivergesByPrincipal(t *testing.T) {
+	t.Parallel()
+
+	backendURL := startEchoPingBackend(t)
+	// The Cedar principal for a JWT-claims-derived caller is Client::"<sub>"
+	// (cedar authorizeToolCall). Give each principal a DISTINCT positively-
+	// permitted tool -- alice may call echo, bob may call ping -- so the two
+	// sessions' tools/list projections (gated by these call_tool permissions)
+	// must diverge in BOTH directions on the same running server.
+	ts := newCedarAuthzTestServer(t, backendURL,
+		`permit(principal == Client::"alice", action == Action::"call_tool", resource == Tool::"echo");`,
+		`permit(principal == Client::"bob", action == Action::"call_tool", resource == Tool::"ping");`)
+
+	alice := NewMCPTestClient(t, ts.URL).WithPrincipal("alice")
+	alice.InitializeSession()
+	bob := NewMCPTestClient(t, ts.URL).WithPrincipal("bob")
+	bob.InitializeSession()
+
+	// Wait until EACH session has registered its OWN permitted tool. This is
+	// the anti-vacuity guard: it proves both sessions finished their
+	// (asynchronous) registration and each principal resolved to its own
+	// identity. Without it, an empty tools/list (registration still pending)
+	// would be indistinguishable from a correctly-filtered one, so a real
+	// cross-principal projection leak could pass unnoticed.
+	waitForClientTool(t, alice, "echo")
+	waitForClientTool(t, bob, "ping")
+
+	// Divergence in both directions: alice sees echo but NOT bob's ping; bob
+	// sees ping but NOT alice's echo. A regression that collapsed all sessions
+	// onto one fixed principal, or shared a cached projection across principals,
+	// would leak the other principal's tool here.
+	aliceTools := listToolsBody(t, alice)
+	assert.Contains(t, aliceTools, `"echo"`, "alice must see her permitted tool echo")
+	assert.NotContains(t, aliceTools, `"ping"`,
+		"alice must NOT see bob's tool ping on the SAME server instance")
+
+	bobTools := listToolsBody(t, bob)
+	assert.Contains(t, bobTools, `"ping"`, "bob must see his permitted tool ping")
+	assert.NotContains(t, bobTools, `"echo"`,
+		"bob must NOT see alice's tool echo on the SAME server instance")
+}
+
+// TestRegression_PerSessionToolCall_DeniedForUnprivilegedPrincipal is the
+// call-path counterpart of TestRegression_PerSessionToolProjection_DivergesByPrincipal:
+// on the SAME running server, a tools/call for a tool permitted to one
+// principal (alice) must succeed, while the identical call from a different
+// principal (bob) on their own concurrently-registered session must be denied
+// by the pre-dispatch authorization gate (403), not silently allowed through a
+// shared/fixed identity.
+func TestRegression_PerSessionToolCall_DeniedForUnprivilegedPrincipal(t *testing.T) {
+	t.Parallel()
+
+	backendURL := startRealMCPBackend(t)
+	ts := newCedarAuthzTestServer(t, backendURL,
+		`permit(principal == Client::"alice", action == Action::"call_tool", resource == Tool::"echo");`)
+
+	alice := NewMCPTestClient(t, ts.URL).WithPrincipal("alice")
+	alice.InitializeSession()
+	bob := NewMCPTestClient(t, ts.URL).WithPrincipal("bob")
+	bob.InitializeSession()
+
+	// Wait for alice's session to register echo before calling it.
+	waitForClientTool(t, alice, "echo")
+
+	aliceResp := alice.CallTool("echo", map[string]any{"input": "hello"})
+	defer aliceResp.Body.Close()
+	aliceBody, err := io.ReadAll(aliceResp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, aliceResp.StatusCode,
+		"alice is permitted to call echo; body: %s", string(aliceBody))
+	assert.Contains(t, string(aliceBody), "hello", "alice's permitted call must reach the real backend")
+
+	bobResp := bob.CallTool("echo", map[string]any{"input": "hello"})
+	defer bobResp.Body.Close()
+	bobBody, err := io.ReadAll(bobResp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusForbidden, bobResp.StatusCode,
+		"bob is not permitted to call echo on the SAME running server; body: %s", string(bobBody))
+	rpcErr := parseRPCError(t, bobBody)
+	require.True(t, rpcErr.present, "the 403 must carry a JSON-RPC error envelope, body: %s", string(bobBody))
+	assert.Equal(t, mcpparser.JSONRPCCodeDenied, rpcErr.code,
+		"bob's denied call must surface the genericized authorization JSON-RPC error code")
+}
+
+// findToolCallAuditEvent reads the newline-delimited JSON audit log at path and
+// returns the first "mcp_tool_call" event, or nil if none is present yet.
+func findToolCallAuditEvent(t *testing.T, path string) map[string]any {
+	t.Helper()
+	return findAuditEvent(t, path, "mcp_tool_call")
+}
+
+// findAuditEvent reads the newline-delimited JSON audit log at path and returns
+// the first event whose "type" matches eventType, or nil if none is present yet.
+func findAuditEvent(t *testing.T, path string, eventType string) map[string]any {
+	t.Helper()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var event map[string]any
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			continue
+		}
+		if event["type"] == eventType {
+			return event
+		}
+	}
+	return nil
 }

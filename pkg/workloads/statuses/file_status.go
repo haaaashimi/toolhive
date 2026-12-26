@@ -22,7 +22,6 @@ import (
 	"github.com/stacklok/toolhive/pkg/lockfile"
 	"github.com/stacklok/toolhive/pkg/process"
 	"github.com/stacklok/toolhive/pkg/state"
-	"github.com/stacklok/toolhive/pkg/transport"
 	transporttypes "github.com/stacklok/toolhive/pkg/transport/types"
 	"github.com/stacklok/toolhive/pkg/workloads/types"
 )
@@ -114,9 +113,182 @@ func (f *fileStatusManager) isRemoteWorkload(ctx context.Context, workloadName s
 	return strings.TrimSpace(config.RemoteURL) != "", nil
 }
 
+type savedRunConfigSummary struct {
+	ContainerRuntime string          `json:"container_runtime"`
+	Group            json.RawMessage `json:"group"`
+	Image            json.RawMessage `json:"image"`
+	Port             json.RawMessage `json:"port"`
+	Host             json.RawMessage `json:"host"`
+	Transport        json.RawMessage `json:"transport"`
+	ProxyMode        json.RawMessage `json:"proxy_mode"`
+	RemoteURL        json.RawMessage `json:"remote_url"`
+	ContainerLabels  json.RawMessage `json:"container_labels"`
+}
+
+// getSavedRunConfigSummary reads minimal ownership and optional display metadata
+// from a workload's persisted run configuration, returning nil when absent or
+// unreadable. Optional display fields are captured as json.RawMessage so
+// malformed display metadata (such as a non-string label value) can never
+// disable runtime ownership detection.
+func (f *fileStatusManager) getSavedRunConfigSummary(ctx context.Context, workloadName string) *savedRunConfigSummary {
+	if f.runConfigStore == nil {
+		return nil
+	}
+	exists, err := f.runConfigStore.Exists(ctx, workloadName)
+	if err != nil || !exists {
+		return nil
+	}
+	reader, err := f.runConfigStore.GetReader(ctx, workloadName)
+	if err != nil {
+		return nil
+	}
+	defer func() {
+		if err := reader.Close(); err != nil {
+			slog.Warn("failed to close reader", "error", err)
+		}
+	}()
+
+	var summary savedRunConfigSummary
+	if err := json.NewDecoder(reader).Decode(&summary); err != nil {
+		return nil
+	}
+	summary.ContainerRuntime = strings.TrimSpace(summary.ContainerRuntime)
+	return &summary
+}
+
+func decodeOptionalString(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(value)
+}
+
+func decodeOptionalStringMap(raw json.RawMessage) map[string]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var strict map[string]string
+	if err := json.Unmarshal(raw, &strict); err == nil {
+		return strict
+	}
+	// Fall back to keeping valid string entries if one label value is malformed.
+	var loose map[string]any
+	if err := json.Unmarshal(raw, &loose); err != nil {
+		return nil
+	}
+	out := make(map[string]string, len(loose))
+	for k, v := range loose {
+		if s, ok := v.(string); ok {
+			out[k] = s
+		}
+	}
+	return out
+}
+
+func (s *savedRunConfigSummary) effectiveContainerRuntime() string {
+	if s == nil || decodeOptionalString(s.RemoteURL) != "" {
+		return ""
+	}
+	if s.ContainerRuntime != "" {
+		return s.ContainerRuntime
+	}
+	return string(rt.TypeDocker)
+}
+
+// hasRuntimeMismatch reports whether workloadName is persisted as owned by a
+// different container runtime family than f.runtime (for example, an Apple
+// workload inspected while Docker is active, or a pre-upgrade Docker workload
+// without container_runtime inspected while Apple is active). When true, it
+// also returns the persisted summary so callers can populate group/package/URL
+// metadata without querying the active runtime.
+func (f *fileStatusManager) hasRuntimeMismatch(ctx context.Context, workloadName string) (*savedRunConfigSummary, bool) {
+	activeFamily := rt.Family(f.runtime)
+	if activeFamily == "" {
+		return nil, false
+	}
+	summary := f.getSavedRunConfigSummary(ctx, workloadName)
+	effectiveRuntime := summary.effectiveContainerRuntime()
+	if effectiveRuntime == "" || effectiveRuntime == activeFamily {
+		return nil, false
+	}
+	return summary, true
+}
+
+func applyRunConfigSummary(workload *core.Workload, summary *savedRunConfigSummary) {
+	if workload == nil || summary == nil {
+		return
+	}
+	if workload.Group == "" {
+		workload.Group = decodeOptionalString(summary.Group)
+	}
+	if workload.Package == "" {
+		workload.Package = decodeOptionalString(summary.Image)
+	}
+	if workload.Port == 0 && len(summary.Port) > 0 {
+		var port int
+		if err := json.Unmarshal(summary.Port, &port); err == nil && port > 0 {
+			workload.Port = port
+		}
+	}
+	applyRunConfigTransportAndLabels(workload, summary)
+	applyRunConfigURL(workload, summary)
+	if effectiveRuntime := summary.effectiveContainerRuntime(); workload.StatusContext == "" && effectiveRuntime != "" {
+		workload.StatusContext = fmt.Sprintf("managed by %s runtime", effectiveRuntime)
+	}
+}
+
+func applyRunConfigTransportAndLabels(workload *core.Workload, summary *savedRunConfigSummary) {
+	if workload.TransportType == "" {
+		if transportStr := decodeOptionalString(summary.Transport); transportStr != "" {
+			if tType, err := transporttypes.ParseTransportType(transportStr); err == nil {
+				workload.TransportType = tType
+			}
+		}
+	}
+	if workload.ProxyMode == "" && workload.TransportType != "" {
+		workload.ProxyMode = types.GetEffectiveProxyMode(workload.TransportType, decodeOptionalString(summary.ProxyMode))
+	}
+	if len(workload.Labels) > 0 {
+		return
+	}
+	parsedLabels := decodeOptionalStringMap(summary.ContainerLabels)
+	if len(parsedLabels) == 0 {
+		return
+	}
+	userLabels := make(map[string]string)
+	for k, v := range parsedLabels {
+		if !labels.IsStandardToolHiveLabel(k) {
+			userLabels[k] = v
+		}
+	}
+	if len(userLabels) > 0 {
+		workload.Labels = userLabels
+	}
+}
+
+func applyRunConfigURL(workload *core.Workload, summary *savedRunConfigSummary) {
+	if workload.URL != "" || workload.Port <= 0 || workload.TransportType == "" {
+		return
+	}
+	host := transporttypes.EffectiveProxyHost(decodeOptionalString(summary.Host), transporttypes.LocalhostIPv4)
+	workload.URL = transporttypes.GenerateMCPServerURL(
+		workload.TransportType.String(),
+		workload.ProxyMode,
+		host,
+		workload.Port,
+		workload.Name,
+		decodeOptionalString(summary.RemoteURL),
+	)
+}
+
 // remoteWorkloadConfig is a minimal struct to parse only the fields we need from RunConfig
 // without importing the runner package (which would create a circular dependency).
 type remoteWorkloadConfig struct {
+	Host            string            `json:"host"`
 	RemoteURL       string            `json:"remote_url"`
 	Port            int               `json:"port"`
 	Transport       string            `json:"transport"` // Parse as string, then convert to transport type
@@ -158,10 +330,11 @@ func (f *fileStatusManager) populateRemoteWorkloadData(ctx context.Context, work
 
 	proxyURL := ""
 	if config.Port > 0 {
-		proxyURL = transport.GenerateMCPServerURL(
+		host := transporttypes.EffectiveProxyHost(config.Host, transporttypes.LocalhostIPv4)
+		proxyURL = transporttypes.GenerateMCPServerURL(
 			transportType.String(),
 			config.ProxyMode,
-			transport.LocalhostIPv4,
+			host,
 			config.Port,
 			workload.Name,
 			config.RemoteURL,
@@ -184,11 +357,12 @@ func (f *fileStatusManager) populateRemoteWorkloadData(ctx context.Context, work
 
 // workloadStatusFile represents the JSON structure stored on disk
 type workloadStatusFile struct {
-	Status        rt.WorkloadStatus `json:"status"`
-	StatusContext string            `json:"status_context,omitempty"`
-	CreatedAt     time.Time         `json:"created_at"`
-	UpdatedAt     time.Time         `json:"updated_at"`
-	ProcessID     int               `json:"process_id"`
+	Status            rt.WorkloadStatus `json:"status"`
+	StatusContext     string            `json:"status_context,omitempty"`
+	CreatedAt         time.Time         `json:"created_at"`
+	UpdatedAt         time.Time         `json:"updated_at"`
+	ProcessID         int               `json:"process_id"`
+	ProcessCreateTime int64             `json:"process_create_time,omitempty"`
 }
 
 // GetWorkload retrieves the status of a workload by its name.
@@ -224,6 +398,7 @@ func (f *fileStatusManager) GetWorkload(ctx context.Context, workloadName string
 			if migratedPID, wasMigrated := f.migratePIDFromFile(workloadName, nil); wasMigrated {
 				// Update the status file with the migrated PID
 				statusFile.ProcessID = migratedPID
+				statusFile.ProcessCreateTime = process.CreateTime(migratedPID)
 				statusFile.UpdatedAt = time.Now()
 				if err := f.writeStatusFile(statusFilePath, *statusFile); err != nil {
 					slog.Warn("failed to write migrated PID", "workload", workloadName, "error", err)
@@ -243,33 +418,44 @@ func (f *fileStatusManager) GetWorkload(ctx context.Context, workloadName string
 
 	// If file was found, check if this is a remote workload
 	if fileFound {
-		// Check if this is a remote workload using the state package
-		remote, err := f.isRemoteWorkload(ctx, workloadName)
-		if err != nil {
-			// error is expected
-			slog.Debug("failed to check if workload is remote", "workload", workloadName, "error", err)
-		}
-		if remote {
-			// Populate remote workload data from run config
-			if err := f.populateRemoteWorkloadData(ctx, &result); err != nil {
-				slog.Warn("failed to populate remote workload data", "workload", workloadName, "error", err)
-				// Mark as remote even if we couldn't load full data
-				result.Remote = true
-				result.Package = "remote (data failed to load)"
-			}
-		}
-
-		// If workload is running, validate against runtime
-		if result.Status == rt.WorkloadStatusRunning {
-			return f.validateRunningWorkload(ctx, workloadName, result, pid)
-		}
-
-		// Return file data
-		return result, nil
+		return f.resolveFileWorkload(ctx, workloadName, result, pid)
 	}
 
 	// File not found, fall back to runtime check
 	return f.getWorkloadFromRuntime(ctx, workloadName)
+}
+
+func (f *fileStatusManager) resolveFileWorkload(
+	ctx context.Context,
+	workloadName string,
+	result core.Workload,
+	pid int,
+) (core.Workload, error) {
+	remote, err := f.isRemoteWorkload(ctx, workloadName)
+	if err != nil {
+		// error is expected
+		slog.Debug("failed to check if workload is remote", "workload", workloadName, "error", err)
+	}
+	if remote {
+		// Populate remote workload data from run config
+		if err := f.populateRemoteWorkloadData(ctx, &result); err != nil {
+			slog.Warn("failed to populate remote workload data", "workload", workloadName, "error", err)
+			// Mark as remote even if we couldn't load full data
+			result.Remote = true
+			result.Package = "remote (data failed to load)"
+		}
+	} else if summary, mismatch := f.hasRuntimeMismatch(ctx, workloadName); mismatch {
+		applyRunConfigSummary(&result, summary)
+		return result, nil
+	}
+
+	// If workload is running, validate against runtime
+	if result.Status == rt.WorkloadStatusRunning {
+		return f.validateRunningWorkload(ctx, workloadName, result, pid)
+	}
+
+	// Return file data
+	return result, nil
 }
 
 func (f *fileStatusManager) ListWorkloads(ctx context.Context, listAll bool, labelFilters []string) ([]core.Workload, error) {
@@ -279,16 +465,26 @@ func (f *fileStatusManager) ListWorkloads(ctx context.Context, listAll bool, lab
 		return nil, fmt.Errorf("failed to parse label filters: %w", err)
 	}
 
+	// Get workloads from files BEFORE snapshotting the runtime. The order is
+	// load-bearing: a workload's status file only flips to `running` after its
+	// container has been created and started, so a file that says `running` in
+	// a snapshot taken at time T implies the container existed before T. If a
+	// later runtime snapshot lacks it, the container is genuinely gone and
+	// handleRuntimeMissing's unhealthy verdict is correct. With the snapshots
+	// the other way round, a workload that starts between the runtime snapshot
+	// and the file read looks like "file running, runtime missing" and gets its
+	// status file permanently overwritten as unhealthy — a healthy, freshly
+	// started workload poisoned by a concurrent `thv list` (see #4432 for the
+	// broader write-on-read hazard in this path).
+	fileWorkloadsWithPID, err := f.getWorkloadsFromFiles()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get workloads from files: %w", err)
+	}
+
 	// Get workloads from runtime
 	runtimeContainers, err := f.runtime.ListWorkloads(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list workloads from runtime: %w", err)
-	}
-
-	// Get workloads from files
-	fileWorkloadsWithPID, err := f.getWorkloadsFromFiles()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get workloads from files: %w", err)
 	}
 
 	// TODO: Fetch the runconfig if present to populate additional fields like package, tool type, group etc.
@@ -373,6 +569,7 @@ func (f *fileStatusManager) setWorkloadStatusInternal(
 		// Only update PID if pidPtr is provided
 		if pidPtr != nil {
 			statusFile.ProcessID = *pidPtr
+			statusFile.ProcessCreateTime = process.CreateTime(*pidPtr)
 		}
 
 		if err = f.writeStatusFile(statusFilePath, *statusFile); err != nil {
@@ -405,6 +602,18 @@ func (f *fileStatusManager) SetWorkloadStatus(
 	contextMsg string,
 ) error {
 	return f.setWorkloadStatusInternal(ctx, workloadName, status, contextMsg, nil)
+}
+
+// SetWorkloadStatusWithPID atomically sets the status and supervisor PID (plus
+// OS process start timestamp) of a workload in a single locked status-file write.
+func (f *fileStatusManager) SetWorkloadStatusWithPID(
+	ctx context.Context,
+	workloadName string,
+	status rt.WorkloadStatus,
+	contextMsg string,
+	pid int,
+) error {
+	return f.setWorkloadStatusInternal(ctx, workloadName, status, contextMsg, &pid)
 }
 
 // DeleteWorkloadStatus removes the status of a workload by its name.
@@ -440,8 +649,9 @@ func (f *fileStatusManager) SetWorkloadPID(ctx context.Context, workloadName str
 			return fmt.Errorf("failed to read existing status for workload %s: %w", workloadName, err)
 		}
 
-		// Update only the PID and UpdatedAt timestamp
+		// Update only the PID, process start time, and UpdatedAt timestamp
 		statusFile.ProcessID = pid
+		statusFile.ProcessCreateTime = process.CreateTime(pid)
 		statusFile.UpdatedAt = time.Now()
 
 		if err = f.writeStatusFile(statusFilePath, *statusFile); err != nil {
@@ -500,6 +710,7 @@ func (f *fileStatusManager) ResetWorkloadPIDIfMatch(ctx context.Context, workloa
 		}
 
 		statusFile.ProcessID = 0
+		statusFile.ProcessCreateTime = 0
 		statusFile.UpdatedAt = time.Now()
 		return f.writeStatusFile(statusFilePath, *statusFile)
 	})
@@ -511,13 +722,32 @@ func (f *fileStatusManager) ResetWorkloadPIDIfMatch(ctx context.Context, workloa
 
 // GetWorkloadPID retrieves the PID of a workload from its status file.
 func (f *fileStatusManager) GetWorkloadPID(ctx context.Context, workloadName string) (int, error) {
-	var pid int
+	pid, _, err := f.GetWorkloadPIDWithCreateTime(ctx, workloadName)
+	return pid, err
+}
+
+// GetWorkloadPIDWithCreateTime retrieves the PID and recorded OS process start
+// timestamp (Unix milliseconds, or 0 if not recorded) from a workload's status file.
+func (f *fileStatusManager) GetWorkloadPIDWithCreateTime(ctx context.Context, workloadName string) (int, int64, error) {
+	snap, _, err := f.GetWorkloadStatusSnapshot(ctx, workloadName)
+	if err != nil {
+		return 0, 0, err
+	}
+	slog.Debug("workload PID retrieved",
+		"workload", workloadName, "pid", snap.ProcessID, "process_create_time", snap.ProcessCreateTime)
+	return snap.ProcessID, snap.ProcessCreateTime, nil
+}
+
+// GetWorkloadStatusSnapshot reads a workload's persisted status, supervisor
+// PID, and process start timestamp in a single locked read.
+func (f *fileStatusManager) GetWorkloadStatusSnapshot(ctx context.Context, workloadName string) (StatusSnapshot, bool, error) {
+	var (
+		snap   StatusSnapshot
+		exists bool
+	)
 
 	err := f.withFileReadLock(ctx, workloadName, func(statusFilePath string) error {
-		// Check if file exists
 		if _, err := os.Stat(statusFilePath); os.IsNotExist(err) {
-			// File doesn't exist, return 0
-			pid = 0
 			return nil
 		} else if err != nil {
 			return fmt.Errorf("failed to check status file for workload %s: %w", workloadName, err)
@@ -528,15 +758,18 @@ func (f *fileStatusManager) GetWorkloadPID(ctx context.Context, workloadName str
 			return fmt.Errorf("failed to read status file for workload %s: %w", workloadName, err)
 		}
 
-		pid = statusFile.ProcessID
+		exists = true
+		snap = StatusSnapshot{
+			Status:            statusFile.Status,
+			ProcessID:         statusFile.ProcessID,
+			ProcessCreateTime: statusFile.ProcessCreateTime,
+		}
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return StatusSnapshot{}, false, err
 	}
-
-	slog.Debug("workload PID retrieved", "workload", workloadName, "pid", pid)
-	return pid, nil
+	return snap, exists, nil
 }
 
 // migratePIDFromFile migrates PID from legacy PID file to status file if needed.
@@ -878,6 +1111,7 @@ func (f *fileStatusManager) getWorkloadsFromFiles() (map[string]workloadWithPID,
 				if migratedPID, wasMigrated := f.migratePIDFromFile(workloadName, nil); wasMigrated {
 					// Update the status file with the migrated PID
 					statusFile.ProcessID = migratedPID
+					statusFile.ProcessCreateTime = process.CreateTime(migratedPID)
 					statusFile.UpdatedAt = time.Now()
 					pid = migratedPID
 					if err := f.writeStatusFile(statusFilePath, *statusFile); err != nil {
@@ -913,6 +1147,13 @@ func (f *fileStatusManager) validateRunningWorkload(
 	// For remote workloads, we don't need to validate against the container runtime
 	// since they don't have containers
 	if result.Remote {
+		return result, nil
+	}
+
+	// Preserve workloads owned by a different container runtime without querying
+	// or poisoning their status file from the currently active runtime.
+	if summary, mismatch := f.hasRuntimeMismatch(ctx, workloadName); mismatch {
+		applyRunConfigSummary(&result, summary)
 		return result, nil
 	}
 
@@ -970,17 +1211,62 @@ func (f *fileStatusManager) handleRuntimeMissing(
 		return fileWorkload, nil
 	}
 
+	// Do not mark a workload unhealthy when it belongs to another container
+	// runtime (e.g., an Apple container workload listed after Docker starts).
+	if summary, mismatch := f.hasRuntimeMismatch(ctx, workloadName); mismatch {
+		applyRunConfigSummary(&fileWorkload, summary)
+		return fileWorkload, nil
+	}
+
 	if fileWorkload.Status == rt.WorkloadStatusRunning || fileWorkload.Status == rt.WorkloadStatusStopped {
 		// The workload cannot be running or stopped if the runtime container is not found
 		contextMsg := fmt.Sprintf("workload %s not found in runtime, marking as unhealthy", workloadName)
-		if err := f.SetWorkloadStatus(ctx, workloadName, rt.WorkloadStatusUnhealthy, contextMsg); err != nil {
+		if err := f.setUnhealthyIfStillPresent(ctx, workloadName, contextMsg); err != nil {
 			return core.Workload{}, err
 		}
+		// The returned view reflects what this list observed regardless of
+		// whether the guarded write persisted anything (the file may have been
+		// removed or repurposed by a concurrent operation in the meantime).
 		fileWorkload.Status = rt.WorkloadStatusUnhealthy
 	}
 
 	// If the workload has another status, like starting or stopping, we can keep it as is
 	return fileWorkload, nil
+}
+
+// setUnhealthyIfStillPresent marks a workload unhealthy only if, re-checked
+// under the file lock, its status file still exists and still claims running
+// or stopped. handleRuntimeMissing decides to mark unhealthy from a snapshot
+// that is stale by the time the write happens; an unconditional
+// SetWorkloadStatus would recreate the file of a workload that `thv rm`
+// deleted in the meantime (SetWorkloadStatus creates missing files), leaving
+// a ghost "unhealthy" entry behind, or clobber a fresher status such as
+// `removing`. Skipping in those cases is not an error: the persisted state is
+// already newer than the observation that triggered the write.
+func (f *fileStatusManager) setUnhealthyIfStillPresent(ctx context.Context, workloadName, contextMsg string) error {
+	return f.withFileLock(ctx, workloadName, func(statusFilePath string) error {
+		if _, err := os.Stat(statusFilePath); os.IsNotExist(err) {
+			slog.Debug("skipping unhealthy mark: status file no longer exists", "workload", workloadName)
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("failed to check status file for workload %s: %w", workloadName, err)
+		}
+
+		statusFile, err := f.readStatusFile(statusFilePath)
+		if err != nil {
+			return fmt.Errorf("failed to read existing status for workload %s: %w", workloadName, err)
+		}
+		if statusFile.Status != rt.WorkloadStatusRunning && statusFile.Status != rt.WorkloadStatusStopped {
+			slog.Debug("skipping unhealthy mark: status changed since observation",
+				"workload", workloadName, "status", statusFile.Status)
+			return nil
+		}
+
+		statusFile.Status = rt.WorkloadStatusUnhealthy
+		statusFile.StatusContext = contextMsg
+		statusFile.UpdatedAt = time.Now()
+		return f.writeStatusFile(statusFilePath, *statusFile)
+	})
 }
 
 // isProxyUnhealthy checks if the proxy process is running for the workload.
@@ -1111,6 +1397,14 @@ func (f *fileStatusManager) mergeRuntimeAndFileWorkloads(
 
 		if fileWorkload.Remote { // Remote workloads are not managed by the container runtime
 			continue // Skip remote workloads here, we add them in workload manager
+		}
+		if summary, mismatch := f.hasRuntimeMismatch(ctx, name); mismatch {
+			// Preserve the saved workload view (including persisted group and
+			// package metadata) without validating against or displaying a
+			// same-name container from a different runtime.
+			applyRunConfigSummary(&fileWorkload, summary)
+			workloadMap[name] = fileWorkload
+			continue
 		}
 		if runtimeContainer, exists := runtimeWorkloadMap[name]; exists {
 			// Validate running workloads similar to GetWorkload

@@ -22,6 +22,23 @@ spec:
       description: Description of the parameter
       required: false
 
+  annotations:                   # Optional: explicit MCP tool annotations
+    title: My Workflow           # Derivation runs at advertise time, not CRD
+                                 # admission. The floor is fail-closed: with
+                                 # one or more tool steps it is always non-nil,
+                                 # and any step with nil/unknown annotations
+                                 # taints it to readOnly=false,
+                                 # destructive=true, openWorld=true.
+    readOnlyHint: false          # ⚠ An explicit readOnlyHint: true here would
+                                 # CONTRADICT the floor whenever a step tool
+                                 # does not declare readOnlyHint: true (the
+                                 # common case), dropping the composite tool
+                                 # from tools/list at runtime with a warning.
+                                 # thv vmcp validate does NOT catch this — it
+                                 # surfaces only in the vMCP logs. Prefer
+                                 # leaving readOnlyHint unset (derive it) or
+                                 # declaring a value no safer than the floor.
+
   steps:                         # Required: workflow steps
     - id: step1
       type: tool                 # tool|elicitation|forEach
@@ -278,12 +295,20 @@ steps:
 - ✅ All `dependsOn` step IDs must exist
 - ✅ No circular dependencies
 - ✅ Tool format: `workload_id.tool_name`
+- ✅ Elicitation `schema`: a flat `type: object` whose properties are primitives (`string`, `number`, `integer`, `boolean`, string enums, multi-select string enums), at most 100 KiB. `$ref`, `$defs`, `allOf`/`anyOf`/`oneOf` compositions and nested objects are rejected. See the [composite tool guide](virtualmcpcompositetooldefinition-guide.md#elicitation-phase-2)
 - ✅ Max retry count: 10 (runtime capped - values > 10 are silently reduced with warning)
 - ✅ Max workflow steps: 100 (runtime enforced - workflows > 100 steps fail validation)
 - ✅ forEach maxIterations: 1000 (hard cap), defaults to 100
 - ✅ forEach maxParallel: 50 (hard cap), defaults to DAG maxParallel (10)
 - ✅ forEach inner step must be type `tool` (no nested forEach or elicitation)
 - ✅ forEach `itemVar` cannot be `index` (reserved)
+- ✅ `parameters` and elicitation `schema`: every `$ref` must resolve within the schema; external documents are never loaded. Local references such as `#/definitions/address`, `#/$defs/Address` or `#` work, including self-referencing ones like `{"allOf":[{"$ref":"#"}]}`, which used to crash the operator. A reference that resolves outside the schema is rejected without a fetch, whatever the `$ref`, `$id` or `$schema` says. Also rejected:
+  - a `$ref` that resolves to a `$id` two schemas declare, or a `$id` that does not resolve against the enclosing one. Duplicate `id` members in `examples` or `default` data are fine;
+  - schemas over 100 KiB;
+  - schemas that are too expensive to compile. The schema counts once, and each distinct `$ref` string counts its target again, including two spellings of one target such as `#/definitions/a` and `#/definitions/%61`. Patterns and `patternProperties` keys count by their expanded size (a counted repetition such as `{0,63}` multiplies its operand, and a character class counts by its ranges, so `\pL` is large), and `enum` and `required` lists by their length squared. Generated pydantic, fastmcp or zod schemas use a small part of the limit; a 95 KB pydantic-style schema with a constrained-string pattern in each of its 160 models uses about half.
+
+  An inline composite tool that breaks these rules sets `Valid=False` with reason `ValidationFailed` on its VirtualMCPServer; a referenced VirtualMCPCompositeToolDefinition that breaks them fails the vMCP server's config validation at startup. The message names the field but never the reference text.
+- ✅ Annotations must not contradict the step-derived safety floor (e.g. `readOnlyHint: true` when a step is not read-only) — a contradicting composite tool is **dropped from `tools/list` at runtime** with a warning in the vMCP logs (more-conservative hints, e.g. `readOnlyHint: false`, are allowed)
 
 **Note**: Max retry and max steps limits are currently enforced at runtime. Future work may add CRD-level validation (`+kubebuilder:validation:MaxItems=100`) and webhook validation to fail at submission time rather than execution time.
 

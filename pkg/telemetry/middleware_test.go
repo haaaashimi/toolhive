@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,6 +23,8 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"go.uber.org/mock/gomock"
@@ -430,6 +433,39 @@ func TestHTTPMiddleware_SanitizeArguments(t *testing.T) {
 				"long_text": strings.Repeat("a", 150),
 			},
 			expected: "long_text=" + strings.Repeat("a", 100) + "...",
+		},
+		{
+			name: "sensitive key in nested map",
+			arguments: map[string]interface{}{
+				"config": map[string]interface{}{
+					"api_key": "secret123",
+					"region":  "us",
+				},
+			},
+			expected: "config=map[api_key:[REDACTED] region:us]",
+		},
+		{
+			name: "sensitive key inside array",
+			arguments: map[string]interface{}{
+				"items": []interface{}{
+					map[string]interface{}{"token": "bearer-token"},
+					"plain",
+				},
+			},
+			expected: "items=[map[token:[REDACTED]] plain]",
+		},
+		{
+			name: "sensitive key deeply nested",
+			arguments: map[string]interface{}{
+				"a": map[string]interface{}{
+					"b": []interface{}{
+						[]interface{}{
+							map[string]interface{}{"password": "mysecret"},
+						},
+					},
+				},
+			},
+			expected: "a=map[b:[[map[password:[REDACTED]]]]]",
 		},
 		{
 			name: "very long result truncation",
@@ -904,6 +940,48 @@ func TestHTTPMiddleware_addEnvironmentAttributes(t *testing.T) {
 	}
 }
 
+// TestHTTPMiddleware_addEnvironmentAttributes_SkipsAssignments verifies that
+// empty names and "NAME=value" entries (which may carry a credential) never
+// become span attribute names, while other names are emitted unchanged.
+func TestHTTPMiddleware_addEnvironmentAttributes_SkipsAssignments(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		envVars  []string
+		expected map[string]interface{}
+	}{
+		{
+			name:     "assignments and empty names are skipped",
+			envVars:  []string{"OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic dG9rZW46cHc=", "b=2", ""},
+			expected: map[string]interface{}{},
+		},
+		{
+			name:    "non-portable names are emitted",
+			envVars: []string{"my-var", "my.var", "1ABC", "PLAIN_NAME"},
+			expected: map[string]interface{}{
+				"environment.my-var":     "",
+				"environment.my.var":     "",
+				"environment.1ABC":       "",
+				"environment.PLAIN_NAME": "",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			span := &mockSpan{attributes: make(map[string]interface{})}
+			middleware := &HTTPMiddleware{config: Config{EnvironmentVariables: tt.envVars}}
+
+			middleware.addEnvironmentAttributes(span)
+
+			assert.Equal(t, tt.expected, span.attributes)
+		})
+	}
+}
+
 // mockSpan implements trace.Span for testing
 type mockSpan struct {
 	trace.Span
@@ -1000,10 +1078,11 @@ func TestCreateMiddleware_ValidConfig(t *testing.T) {
 				Transport:  "sse",
 			},
 			expectError: false,
-			expectedCalls: func(runner *mocks.MockMiddlewareRunner, config *mocks.MockRunnerConfig) {
+			expectedCalls: func(runner *mocks.MockMiddlewareRunner, _ *mocks.MockRunnerConfig) {
 				runner.EXPECT().AddMiddleware(gomock.Any(), gomock.Any()).Times(1)
+				// The application port is not read here: the runner serves
+				// metrics on a separate diagnostics listener.
 				runner.EXPECT().SetPrometheusHandler(gomock.Any()).Times(1)
-				config.EXPECT().GetPort().Return(8080).Times(1)
 			},
 		},
 		{
@@ -1023,10 +1102,9 @@ func TestCreateMiddleware_ValidConfig(t *testing.T) {
 				Transport:  "stdio",
 			},
 			expectError: false,
-			expectedCalls: func(runner *mocks.MockMiddlewareRunner, config *mocks.MockRunnerConfig) {
+			expectedCalls: func(runner *mocks.MockMiddlewareRunner, _ *mocks.MockRunnerConfig) {
 				runner.EXPECT().AddMiddleware(gomock.Any(), gomock.Any()).Times(1)
 				runner.EXPECT().SetPrometheusHandler(gomock.Any()).Times(1)
-				config.EXPECT().GetPort().Return(8080).Times(1)
 			},
 		},
 		{
@@ -1524,7 +1602,6 @@ func TestFactoryMiddleware_Integration(t *testing.T) {
 		mockRunner := mocks.NewMockMiddlewareRunner(ctrl)
 		mockConfig := mocks.NewMockRunnerConfig(ctrl)
 		mockRunner.EXPECT().GetConfig().Return(mockConfig).AnyTimes()
-		mockConfig.EXPECT().GetPort().Return(8080).Times(1)
 
 		// Expect middleware to be added and Prometheus handler to be set
 		var capturedMiddleware types.Middleware
@@ -1787,7 +1864,7 @@ func TestHTTPMiddleware_LegacyAttributes_Disabled(t *testing.T) {
 				t.Helper()
 				rw := &responseWriter{statusCode: 200, bytesWritten: 1024}
 
-				middleware.finalizeSpan(span, rw, 100*time.Millisecond)
+				middleware.finalizeSpan(span, rw, 100*time.Millisecond, false)
 
 				// New names should be present
 				assert.Contains(t, span.attributes, "http.response.status_code")
@@ -1808,7 +1885,7 @@ func TestHTTPMiddleware_LegacyAttributes_Disabled(t *testing.T) {
 				t.Helper()
 				rw := &responseWriter{statusCode: 500, bytesWritten: 128}
 
-				middleware.finalizeSpan(span, rw, 50*time.Millisecond)
+				middleware.finalizeSpan(span, rw, 50*time.Millisecond, false)
 
 				// Status should be set to Error for 5xx
 				assert.Equal(t, codes.Error, span.statusCode)
@@ -1823,7 +1900,7 @@ func TestHTTPMiddleware_LegacyAttributes_Disabled(t *testing.T) {
 				t.Helper()
 				rw := &responseWriter{statusCode: 404, bytesWritten: 64}
 
-				middleware.finalizeSpan(span, rw, 30*time.Millisecond)
+				middleware.finalizeSpan(span, rw, 30*time.Millisecond, false)
 
 				// 4xx: Client errors leave span status Unset (not server errors)
 				assert.Equal(t, codes.Unset, span.statusCode)
@@ -2065,7 +2142,7 @@ func TestHTTPMiddleware_LegacyAttributes_Enabled(t *testing.T) {
 				rw := &responseWriter{statusCode: 201, bytesWritten: 2048}
 				duration := 250 * time.Millisecond
 
-				middleware.finalizeSpan(span, rw, duration)
+				middleware.finalizeSpan(span, rw, duration, false)
 
 				// New names
 				assert.Equal(t, int64(201), span.attributes["http.response.status_code"])
@@ -2460,4 +2537,223 @@ func TestRecordSSEConnection_DualEmission(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTruncateLabelValue(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		input string
+		check func(t *testing.T, got string)
+	}{
+		{
+			name:  "empty string is unchanged",
+			input: "",
+			check: func(t *testing.T, got string) {
+				t.Helper()
+				assert.Equal(t, "", got)
+			},
+		},
+		{
+			name:  "value within the cap is unchanged",
+			input: "tools/call",
+			check: func(t *testing.T, got string) {
+				t.Helper()
+				assert.Equal(t, "tools/call", got)
+			},
+		},
+		{
+			name:  "value exactly at the cap is unchanged",
+			input: strings.Repeat("a", maxLabelValueBytes),
+			check: func(t *testing.T, got string) {
+				t.Helper()
+				assert.Equal(t, strings.Repeat("a", maxLabelValueBytes), got)
+			},
+		},
+		{
+			name:  "value over the cap is truncated within the cap and marked",
+			input: strings.Repeat("a", 8*1024*1024),
+			check: func(t *testing.T, got string) {
+				t.Helper()
+				assert.LessOrEqual(t, len(got), maxLabelValueBytes,
+					"truncated value (including marker) must not exceed the cap")
+				assert.True(t, strings.HasSuffix(got, labelTruncationMarker),
+					"truncated value must carry the truncation marker")
+			},
+		},
+		{
+			name: "multi-byte value clamps on a rune boundary",
+			// Each '世' is 3 bytes; a run well over the cap forces truncation
+			// mid-rune unless we clamp to a boundary.
+			input: strings.Repeat("世", maxLabelValueBytes),
+			check: func(t *testing.T, got string) {
+				t.Helper()
+				assert.LessOrEqual(t, len(got), maxLabelValueBytes)
+				assert.True(t, utf8.ValidString(got),
+					"truncation must not split a multi-byte rune")
+				assert.True(t, strings.HasSuffix(got, labelTruncationMarker))
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tt.check(t, truncateLabelValue(tt.input))
+		})
+	}
+}
+
+// TestHTTPMiddleware_TruncatesMetricLabelsKeepsSpanFull is the finding B
+// regression guard: a client-controlled label value (here a tool name) that
+// exceeds the cap must be truncated on every metric it reaches, while the span
+// retains the full value. Cumulative metric readers keep each distinct
+// attribute set resident for the process lifetime, so an unbounded label value
+// is a memory-exhaustion vector; spans are sampled and ephemeral, and the OTEL
+// MCP semconv wants the real value.
+func TestHTTPMiddleware_TruncatesMetricLabelsKeepsSpanFull(t *testing.T) {
+	t.Parallel()
+
+	hugeToolName := strings.Repeat("a", 8*1024*1024)
+
+	recorder := tracetest.NewSpanRecorder()
+	tracerProvider := sdktrace.NewTracerProvider(
+		sdktrace.WithSpanProcessor(recorder),
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+	)
+	t.Cleanup(func() { require.NoError(t, tracerProvider.Shutdown(context.Background())) })
+
+	reader := sdkmetric.NewManualReader()
+	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { require.NoError(t, meterProvider.Shutdown(context.Background())) })
+
+	middleware := NewHTTPMiddleware(
+		Config{ServiceName: "test-service", ServiceVersion: "1.0.0"},
+		tracerProvider,
+		meterProvider,
+		"github",
+		"streamable-http",
+	)
+
+	wrapped := middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	mcpRequest := &mcpparser.ParsedMCPRequest{
+		Method:     "tools/call",
+		ID:         "1",
+		ResourceID: hugeToolName,
+		IsRequest:  true,
+	}
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	req = req.WithContext(context.WithValue(req.Context(), mcpparser.MCPRequestContextKey, mcpRequest))
+	wrapped.ServeHTTP(httptest.NewRecorder(), req)
+
+	// Every metric label carrying the tool name must be bounded.
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+
+	checked := map[string]bool{}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			for _, attrs := range dataPointAttributes(m) {
+				for _, key := range []string{"mcp_resource_id", "tool", "gen_ai.tool.name"} {
+					if v, ok := attrs[key]; ok {
+						s, _ := v.(string)
+						assert.LessOrEqual(t, len(s), maxLabelValueBytes,
+							"metric %q label %q must be truncated", m.Name, key)
+						assert.True(t, strings.HasSuffix(s, labelTruncationMarker),
+							"metric %q label %q must carry the truncation marker", m.Name, key)
+						checked[key] = true
+					}
+				}
+			}
+		}
+	}
+	assert.Contains(t, checked, "gen_ai.tool.name", "operation duration tool label should have been asserted")
+	assert.Contains(t, checked, "tool", "tool call counter label should have been asserted")
+	assert.Contains(t, checked, "mcp_resource_id", "request metric mcp_resource_id label should have been asserted")
+
+	// The span keeps the full, untruncated value.
+	spans := recorder.Ended()
+	require.Len(t, spans, 1)
+	spanAttrs := make(map[string]any, len(spans[0].Attributes()))
+	for _, attr := range spans[0].Attributes() {
+		spanAttrs[string(attr.Key)] = attr.Value.AsInterface()
+	}
+	assert.Equal(t, hugeToolName, spanAttrs["gen_ai.tool.name"],
+		"span must retain the full tool name")
+}
+
+// dataPointAttributes flattens the attribute sets of every data point on a
+// metric into string-keyed maps, regardless of the underlying aggregation.
+func dataPointAttributes(m metricdata.Metrics) []map[string]any {
+	var out []map[string]any
+	collect := func(set attribute.Set) {
+		attrs := make(map[string]any, set.Len())
+		for _, kv := range set.ToSlice() {
+			attrs[string(kv.Key)] = kv.Value.AsInterface()
+		}
+		out = append(out, attrs)
+	}
+	switch data := m.Data.(type) {
+	case metricdata.Sum[int64]:
+		for _, dp := range data.DataPoints {
+			collect(dp.Attributes)
+		}
+	case metricdata.Sum[float64]:
+		for _, dp := range data.DataPoints {
+			collect(dp.Attributes)
+		}
+	case metricdata.Histogram[float64]:
+		for _, dp := range data.DataPoints {
+			collect(dp.Attributes)
+		}
+	}
+	return out
+}
+
+func TestHTTPMiddleware_SanitizeArguments_DoesNotMutateInput(t *testing.T) {
+	t.Parallel()
+
+	middleware := &HTTPMiddleware{}
+	nested := map[string]interface{}{"api_key": "secret123"}
+	list := []interface{}{map[string]interface{}{"token": "bearer-token"}}
+
+	middleware.sanitizeArguments(map[string]interface{}{
+		"config": nested,
+		"items":  list,
+	})
+
+	require.Equal(t, "secret123", nested["api_key"])
+	require.Equal(t, map[string]interface{}{"token": "bearer-token"}, list[0])
+}
+
+func TestHTTPMiddleware_SanitizeArguments_MultiByteTruncation(t *testing.T) {
+	t.Parallel()
+
+	middleware := &HTTPMiddleware{}
+
+	// "世" is 3 bytes; 100 and 200 are not multiples of 3, so a byte-wise
+	// cut would split a character.
+	t.Run("long value", func(t *testing.T) {
+		t.Parallel()
+		result := middleware.sanitizeArguments(map[string]interface{}{
+			"text": strings.Repeat("世", 100),
+		})
+		assert.True(t, utf8.ValidString(result), "result must be valid UTF-8: %q", result)
+		assert.True(t, strings.HasSuffix(result, "..."))
+	})
+
+	t.Run("long joined result", func(t *testing.T) {
+		t.Parallel()
+		result := middleware.sanitizeArguments(map[string]interface{}{
+			"a": strings.Repeat("世", 33),
+			"b": strings.Repeat("世", 33),
+			"c": strings.Repeat("世", 33),
+		})
+		assert.True(t, utf8.ValidString(result), "result must be valid UTF-8: %q", result)
+		assert.True(t, strings.HasSuffix(result, "..."))
+	})
 }

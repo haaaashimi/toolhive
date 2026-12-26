@@ -1,0 +1,49 @@
+# Proxy-runner Role for the stdio transport.
+# The proxy attaches to the MCP pod's stdio, so it is granted pods/attach on
+# that pod on top of the shared rules. Keep in step with proxyRunnerRBACRules
+# in cmd/thv-operator/controllers/mcpserver_controller.go; chainsaw matches the
+# rules positionally, so order matters.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: (join('-', [$testPrefix, 'proxy-runner']))
+  namespace: toolhive-system
+rules:
+- apiGroups:
+  - apps
+  resources:
+  - statefulsets
+  resourceNames:
+  - ($testPrefix)
+  verbs:
+  - get
+  - watch
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - services
+  resourceNames:
+  - (join('-', ['mcp', $testPrefix]))
+  - (join('-', ['mcp', $testPrefix, 'headless']))
+  verbs:
+  - get
+  - patch
+  - delete
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods/attach
+  resourceNames:
+  - (join('-', [$testPrefix, '0']))
+  verbs:
+  - create
+  - get

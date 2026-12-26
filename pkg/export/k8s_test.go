@@ -17,6 +17,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/authz"
 	"github.com/stacklok/toolhive/pkg/authz/authorizers/cedar"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/runner"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 )
@@ -84,6 +85,19 @@ func TestWriteK8sManifest(t *testing.T) {
 			},
 		},
 		{
+			name: "max request body size survives manifest round trip",
+			config: &runner.RunConfig{
+				Image:              "ghcr.io/stacklok/mcp-server:latest",
+				Name:               "body-limit",
+				Transport:          types.TransportTypeStdio,
+				MaxRequestBodySize: 16 << 20,
+			},
+			validateFn: func(t *testing.T, mcpServer *v1beta1.MCPServer) {
+				t.Helper()
+				assert.Equal(t, int64(16<<20), mcpServer.Spec.MaxRequestBodySize)
+			},
+		},
+		{
 			name: "config with environment variables",
 			config: &runner.RunConfig{
 				Image:     "ghcr.io/stacklok/mcp-server-github:latest",
@@ -130,7 +144,7 @@ func TestWriteK8sManifest(t *testing.T) {
 			},
 		},
 		{
-			name: "config with permission profile",
+			name: "config with permission profile omits unsupported field",
 			config: &runner.RunConfig{
 				Image:     "ghcr.io/stacklok/mcp-server:latest",
 				Name:      "test",
@@ -143,9 +157,7 @@ func TestWriteK8sManifest(t *testing.T) {
 			},
 			validateFn: func(t *testing.T, mcpServer *v1beta1.MCPServer) {
 				t.Helper()
-				require.NotNil(t, mcpServer.Spec.PermissionProfile)
-				assert.Equal(t, v1beta1.PermissionProfileTypeBuiltin, mcpServer.Spec.PermissionProfile.Type)
-				assert.Equal(t, "none", mcpServer.Spec.PermissionProfile.Name)
+				assert.Nil(t, mcpServer.Spec.PermissionProfile)
 			},
 		},
 		{
@@ -187,6 +199,21 @@ func TestWriteK8sManifest(t *testing.T) {
 				t.Helper()
 				require.NotNil(t, mcpServer.Spec.Audit)
 				assert.True(t, mcpServer.Spec.Audit.Enabled)
+			},
+		},
+		{
+			name: "config with instructions",
+			config: &runner.RunConfig{
+				Image:        "ghcr.io/stacklok/mcp-server:latest",
+				Name:         "test",
+				BaseName:     "test",
+				Transport:    types.TransportTypeStdio,
+				Instructions: &instructions.Config{Mode: instructions.ModeReplace, Value: "policy"},
+			},
+			validateFn: func(t *testing.T, mcpServer *v1beta1.MCPServer) {
+				t.Helper()
+				assert.Equal(t, &instructions.Config{Mode: instructions.ModeReplace, Value: "policy"},
+					mcpServer.Spec.Instructions)
 			},
 		},
 		{
@@ -487,5 +514,38 @@ func TestRunConfigToMCPServer(t *testing.T) {
 		mcpServer, err := runConfigToMCPServer(config)
 		require.NoError(t, err)
 		assert.Equal(t, "my-name-with-caps", mcpServer.Name)
+	})
+
+	t.Run("orders env vars by name", func(t *testing.T) {
+		t.Parallel()
+
+		config := &runner.RunConfig{
+			Image:     "test:latest",
+			Name:      "env-order",
+			Transport: types.TransportTypeStdio,
+			EnvVars: map[string]string{
+				"ZETA":         "z",
+				"API_KEY":      "k",
+				"MCP_PORT":     "8080",
+				"DEBUG":        "true",
+				"GITHUB_TOKEN": "t",
+				"BASE_URL":     "http://example",
+			},
+		}
+		want := []string{"API_KEY", "BASE_URL", "DEBUG", "GITHUB_TOKEN", "MCP_PORT", "ZETA"}
+
+		// One call on a map this small can come out sorted by chance, so
+		// convert several times.
+		for range 20 {
+			mcpServer, err := runConfigToMCPServer(config)
+			require.NoError(t, err)
+
+			names := make([]string, 0, len(mcpServer.Spec.Env))
+			for _, env := range mcpServer.Spec.Env {
+				names = append(names, env.Name)
+				assert.Equal(t, config.EnvVars[env.Name], env.Value)
+			}
+			require.Equal(t, want, names)
+		}
 	})
 }

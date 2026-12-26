@@ -23,6 +23,7 @@ import (
 var (
 	host                   string
 	port                   int
+	serveAllowedOrigins    []string
 	enableDocs             bool
 	socketPath             string
 	sentryDSN              string
@@ -58,9 +59,8 @@ var serveCmd = &cobra.Command{
 			env = os.Getenv("SENTRY_ENVIRONMENT")
 		}
 
-		// Initialize Sentry for error reporting and panic capture.
-		// Must happen before telemetry.NewServeProvider so the Sentry span
-		// processor is registered in time to be picked up by NewProvider.
+		// Initialize Sentry for error reporting and trace export. This must happen
+		// before telemetry.NewServeProvider so its trace exporter is registered.
 		sentryCfg := sentrypkg.Config{
 			DSN:              dsn,
 			Environment:      env,
@@ -70,20 +70,19 @@ var serveCmd = &cobra.Command{
 		if err := sentrypkg.Init(sentryCfg); err != nil {
 			return fmt.Errorf("failed to initialize sentry: %w", err)
 		}
+		defer sentrypkg.Close()
 
 		// Initialize OTEL provider from global config (thv config otel set-endpoint).
-		// If Sentry is also initialized, the Sentry span processor is wired in so spans
-		// are exported to both the configured OTLP backend and Sentry simultaneously.
+		// When Sentry is initialized, its trace exporter is added as a span processor,
+		// so spans reach both the configured OTLP backend and Sentry.
 		otelProvider, otelEnabled, err := telemetry.NewServeProvider(ctx)
 		if err != nil {
 			return err
 		}
 
 		// Shutdown ordering is intentionally LIFO via defer:
-		//   1. OTEL provider shuts down first — flushes the Sentry span processor
-		//      (which calls hub.Flush internally) before the Sentry client is closed.
-		//   2. Sentry client closes second — safe because the span processor has
-		//      already flushed by the time sentrypkg.Close() runs.
+		//   1. OTEL provider shuts down first, flushing the Sentry trace exporter.
+		//   2. Sentry client closes second, after trace export has completed.
 		// Using defer instead of a goroutine makes the ordering deterministic.
 		if otelProvider != nil {
 			defer func() {
@@ -94,8 +93,6 @@ var serveCmd = &cobra.Command{
 				}
 			}()
 		}
-		defer sentrypkg.Close()
-
 		// If socket path is provided, use it; otherwise use host:port
 		address := fmt.Sprintf("%s:%d", host, port)
 		isUnixSocket := false
@@ -131,14 +128,21 @@ var serveCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		keySigningCapability, err := s.GenerateKeySigningCapability()
+		if err != nil {
+			return err
+		}
 		builder := s.NewServerBuilder().
 			WithAddress(address).
 			WithUnixSocket(isUnixSocket).
 			WithDebugMode(debugMode).
 			WithDocs(enableDocs).
 			WithNonce(nonce).
+			WithKeySigningCapability(keySigningCapability).
 			WithOIDCConfig(oidcConfig).
-			WithOtelEnabled(otelEnabled)
+			WithAllowedOrigins(serveAllowedOrigins).
+			WithOtelEnabled(otelEnabled).
+			WithUsageInventory(true)
 
 		if ApplyServerExtensions != nil {
 			ApplyServerExtensions(builder)
@@ -155,6 +159,12 @@ var serveCmd = &cobra.Command{
 func init() {
 	serveCmd.Flags().StringVar(&host, "host", "127.0.0.1", "Host address to bind the server to")
 	serveCmd.Flags().IntVar(&port, "port", 8080, "Port to bind the server to")
+	serveCmd.Flags().StringArrayVar(&serveAllowedOrigins, "allowed-origins", nil,
+		"Exact-match allowlist for the HTTP Origin header (repeatable), each entry scheme://host[:port]; "+
+			"replaces the loopback defaults a loopback bind derives, so re-add http://localhost:PORT if you use "+
+			"/api/doc. Without it, non-loopback binds reject every browser request that carries an Origin. "+
+			"The host name of each entry is also accepted in the Host header, which is how a client reaching "+
+			"the API by another DNS name or a non-loopback IP address is admitted. Example: https://toolhive.example.com")
 	serveCmd.Flags().BoolVar(&enableDocs, "openapi", false,
 		"Enable OpenAPI documentation endpoints (/api/openapi.json and /api/doc)")
 	serveCmd.Flags().StringVar(&socketPath, "socket", "",

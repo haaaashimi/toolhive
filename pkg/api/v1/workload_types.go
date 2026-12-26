@@ -42,10 +42,13 @@ type workloadStatusResponse struct {
 type updateRequest struct {
 	// Docker image to use
 	Image string `json:"image"`
-	// RuntimeConfig is only accepted on create/update when image is a protocol
-	// URI such as go://, npx://, or uvx://.
-	// GET responses may include runtime_config for existing workloads, but
-	// clients should not send it back with a built/non-protocol image.
+	// RuntimeConfig is accepted on create/update when image is a protocol
+	// URI such as go://, npx://, or uvx://. GET responses may include
+	// runtime_config for existing workloads; on update it may be sent back
+	// unchanged even with a built/non-protocol image, as long as it exactly
+	// matches the persisted config and the image and URL are unchanged - it
+	// is then preserved rather than applied to a rebuild. Any other
+	// runtime_config on a non-protocol image is rejected.
 	RuntimeConfig *templates.RuntimeConfig `json:"runtime_config,omitempty"`
 	// Host to bind to
 	Host string `json:"host"`
@@ -55,6 +58,11 @@ type updateRequest struct {
 	TargetPort int `json:"target_port"`
 	// Port for the HTTP proxy to listen on
 	ProxyPort int `json:"proxy_port"`
+	// Maximum inbound MCP proxy request body size in bytes. Zero uses the default limit of 8 MiB.
+	MaxRequestBodySize int64 `json:"max_request_body_size,omitempty"`
+	// Maximum time to read a complete MCP proxy request, expressed as a Go duration string.
+	// Empty or zero uses the default timeout of 30 seconds.
+	ProxyReadTimeout string `json:"proxy_read_timeout,omitempty" example:"30s"`
 	// Environment variables to set in the container
 	EnvVars map[string]string `json:"env_vars"`
 	// Secret parameters to inject
@@ -80,11 +88,19 @@ type updateRequest struct {
 	NetworkIsolation *bool `json:"network_isolation,omitempty"`
 	// Whether to trust X-Forwarded-* headers from reverse proxies
 	TrustProxyHeaders bool `json:"trust_proxy_headers"`
-	// Whether to permit outbound connections to Docker gateway addresses
-	// (host.docker.internal, gateway.docker.internal, 172.17.0.1). These are
+	// Whether to permit outbound connections to Docker or Podman gateway addresses
+	// (all daemon bridge gateways, host.docker.internal, gateway.docker.internal,
+	// and host.containers.internal), and to stop refusing the host's own interface
+	// addresses, which the permission profile then decides about. These are
 	// blocked by default in the egress proxy even when network isolation is on.
-	// Only applicable to Docker deployments with network isolation enabled.
+	// Only applicable to Docker and Podman deployments with network isolation enabled.
+	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
+	// Also lets a profile that allows any host, and hosts matched by a wildcard
+	// allow_host entry, reach other containers on the runtime's bridge networks.
 	AllowDockerGateway bool `json:"allow_docker_gateway,omitempty"`
+	// Whether to mount the container's root filesystem as read-only.
+	// Only applicable to Docker/Podman deployments.
+	ReadOnlyRootfs bool `json:"read_only_rootfs,omitempty"`
 	// Tools filter
 	ToolsFilter []string `json:"tools"`
 	// Tools override
@@ -291,7 +307,6 @@ func runConfigToCreateRequest(runConfig *runner.RunConfig) *createRequest {
 			JwksURL:          runConfig.OIDCConfig.JWKSURL,
 			IntrospectionURL: runConfig.OIDCConfig.IntrospectionURL,
 			ClientID:         runConfig.OIDCConfig.ClientID,
-			ClientSecret:     runConfig.OIDCConfig.ClientSecret,
 			Scopes:           runConfig.OIDCConfig.Scopes,
 		}
 	}
@@ -337,8 +352,6 @@ func runConfigToCreateRequest(runConfig *runner.RunConfig) *createRequest {
 		headers = runConfig.RemoteAuthConfig.Headers
 	}
 
-	authzConfigPath := ""
-
 	// Convert ToolsOverride from runner.ToolOverride to API toolOverride
 	var toolsOverride map[string]toolOverride
 	if runConfig.ToolsOverride != nil {
@@ -368,17 +381,20 @@ func runConfigToCreateRequest(runConfig *runner.RunConfig) *createRequest {
 			CmdArguments:       runConfig.CmdArgs,
 			TargetPort:         runConfig.TargetPort,
 			ProxyPort:          runConfig.Port,
+			MaxRequestBodySize: runConfig.MaxRequestBodySize,
+			ProxyReadTimeout:   runConfig.ProxyReadTimeout,
 			EnvVars:            runConfig.EnvVars,
 			Secrets:            secretParams,
 			Volumes:            runConfig.Volumes,
 			Transport:          string(runConfig.Transport),
-			AuthzConfig:        authzConfigPath,
+			AuthzConfig:        runConfig.AuthzConfigPath,
 			OIDC:               oidcConfig,
 			PermissionProfile:  runConfig.PermissionProfile,
 			ProxyMode:          string(runConfig.ProxyMode),
 			NetworkIsolation:   &runConfig.IsolateNetwork,
 			TrustProxyHeaders:  runConfig.TrustProxyHeaders,
 			AllowDockerGateway: runConfig.AllowDockerGateway,
+			ReadOnlyRootfs:     runConfig.ReadOnlyRootfs,
 			ToolsFilter:        runConfig.ToolsFilter,
 			ToolsOverride:      toolsOverride,
 			Group:              runConfig.Group,
@@ -392,14 +408,11 @@ func runConfigToCreateRequest(runConfig *runner.RunConfig) *createRequest {
 }
 
 func runtimeConfigForResponse(runConfig *runner.RunConfig) *templates.RuntimeConfig {
-	if runConfig == nil || runConfig.RuntimeConfig == nil {
+	if runConfig == nil {
 		return nil
 	}
-
-	return &templates.RuntimeConfig{
-		BuilderImage:       runConfig.RuntimeConfig.BuilderImage,
-		AdditionalPackages: append([]string{}, runConfig.RuntimeConfig.AdditionalPackages...),
-	}
+	// Clone's nil-receiver handling covers a nil runConfig.RuntimeConfig too.
+	return runConfig.RuntimeConfig.Clone()
 }
 
 // validateHeaderForwardConfig validates the header forward configuration.

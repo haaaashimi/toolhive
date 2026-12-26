@@ -7,6 +7,7 @@ package telemetry
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,7 +18,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/stacklok/toolhive/pkg/telemetry/providers"
+	"github.com/stacklok/toolhive-core/telemetry/providers"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 	"github.com/stacklok/toolhive/pkg/versions"
 )
@@ -60,6 +61,17 @@ type Config struct {
 	// +optional
 	SamplingRate string `json:"samplingRate,omitempty" yaml:"samplingRate,omitempty"`
 
+	// SampleUnsampledParents controls how a request is sampled when its incoming
+	// trace context (the traceparent header or the MCP params._meta field) marks
+	// its parent as not sampled. When false, such a request follows its parent
+	// and records no span at any SamplingRate. When true, it is sampled at
+	// SamplingRate, like a request without trace context. A parent marked as
+	// sampled is followed either way.
+	// Only used when TracingEnabled is true.
+	// +kubebuilder:default=false
+	// +optional
+	SampleUnsampledParents bool `json:"sampleUnsampledParents,omitempty" yaml:"sampleUnsampledParents,omitempty"`
+
 	// Headers contains authentication headers for the OTLP endpoint.
 	// +optional
 	Headers map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
@@ -70,11 +82,38 @@ type Config struct {
 	Insecure bool `json:"insecure,omitempty" yaml:"insecure,omitempty"`
 
 	// EnablePrometheusMetricsPath controls whether to expose Prometheus-style /metrics endpoint.
-	// The metrics are served on the main transport port at /metrics.
+	// The metrics are served at /metrics on a dedicated diagnostics port rather than on the
+	// main transport port, so the endpoint can be restricted by port and is not routed
+	// alongside application traffic. The endpoint is unauthenticated either way.
+	// See PrometheusPort and pkg/diagnostics.
 	// This is separate from OTLP metrics which are sent to the Endpoint.
 	// +kubebuilder:default=false
 	// +optional
 	EnablePrometheusMetricsPath bool `json:"enablePrometheusMetricsPath,omitempty" yaml:"enablePrometheusMetricsPath,omitempty"`
+
+	// PrometheusPort is the port the Prometheus /metrics endpoint is served on when
+	// EnablePrometheusMetricsPath is true. It is deliberately not the main transport port,
+	// so that access can be restricted with a NetworkPolicy: NetworkPolicy matches on port,
+	// not on HTTP path, so a shared port makes "allow MCP traffic, deny metrics scraping"
+	// impossible to express. The endpoint itself is unauthenticated, so restricting who can
+	// reach this port is how it is protected.
+	//
+	// Zero selects the default diagnostics port (9464, the OpenTelemetry specification's
+	// Prometheus exporter default). If that port is taken the listener falls back to an
+	// available one and logs the resolved address. Do not route this port publicly.
+	// +optional
+	PrometheusPort int `json:"prometheusPort,omitempty" yaml:"prometheusPort,omitempty"`
+
+	// MetricsOnTransportPort controls whether /metrics is ALSO served on the main
+	// transport port, in addition to the diagnostics port. It exists to give
+	// deployments a migration window: while true, an existing scrape configuration
+	// aimed at the transport port keeps working, and a new one aimed at
+	// PrometheusPort works too, so a scraper can be moved and verified before the
+	// old location goes away. See https://github.com/stacklok/toolhive/issues/6384 for
+	// the removal timeline.
+	//
+	// +optional
+	MetricsOnTransportPort *bool `json:"metricsOnTransportPort,omitempty" yaml:"metricsOnTransportPort,omitempty"`
 
 	// EnvironmentVariables is a list of environment variable names that should be
 	// included in telemetry spans as attributes. Only variables in this list will
@@ -114,7 +153,8 @@ func (c Config) GoString() string {
 	return c.String()
 }
 
-// String returns a human-readable representation of the Config with sensitive header values redacted.
+// String returns a human-readable representation of the Config with sensitive header values
+// and environment variable entries redacted.
 func (c Config) String() string {
 	// Redact header values to prevent credential leakage
 	redactedHeaders := make(map[string]string, len(c.Headers))
@@ -123,13 +163,39 @@ func (c Config) String() string {
 	}
 
 	return fmt.Sprintf("Config{Endpoint: %q, ServiceName: %q, ServiceVersion: %q, TracingEnabled: %t, "+
-		"MetricsEnabled: %t, SamplingRate: %q, Headers: %v, Insecure: %t, "+
-		"EnablePrometheusMetricsPath: %t, EnvironmentVariables: %v, CustomAttributes: %v, "+
+		"MetricsEnabled: %t, SamplingRate: %q, SampleUnsampledParents: %t, Headers: %v, Insecure: %t, "+
+		"EnablePrometheusMetricsPath: %t, PrometheusPort: %d, MetricsOnTransportPort: %t, "+
+		"EnvironmentVariables: [%d redacted], CustomAttributes: %v, "+
 		"UseLegacyAttributes: %t, CACertPath: %q}",
 		c.Endpoint, c.ServiceName, c.ServiceVersion, c.TracingEnabled,
-		c.MetricsEnabled, c.SamplingRate, redactedHeaders, c.Insecure,
-		c.EnablePrometheusMetricsPath, c.EnvironmentVariables, c.CustomAttributes,
+		c.MetricsEnabled, c.SamplingRate, c.SampleUnsampledParents, redactedHeaders, c.Insecure,
+		c.EnablePrometheusMetricsPath, c.PrometheusPort, c.ServeMetricsOnTransportPort(),
+		len(c.EnvironmentVariables), c.CustomAttributes,
 		c.UseLegacyAttributes, c.CACertPath)
+}
+
+// DefaultMetricsOnTransportPort is the value used when Config.MetricsOnTransportPort
+// is unset.
+//
+// True during the deprecation window: /metrics is served on both the transport port
+// and the diagnostics port, so no existing scrape configuration breaks. Flipping this
+// to false is the entire cutover — it stops serving the transport-port copy and leaves
+// only the diagnostics port. Deployments that set MetricsOnTransportPort explicitly
+// are unaffected by the flip, by design.
+//
+// Flipping it is not the whole job: #6384 carries the timeline and the cleanup this
+// field, its CLI flag, and its CRD entry all need afterwards.
+const DefaultMetricsOnTransportPort = true
+
+// ServeMetricsOnTransportPort reports whether /metrics should also be served on the
+// main transport port. It resolves the unset case at the point of use, which is what
+// makes changing DefaultMetricsOnTransportPort take effect for workloads that already
+// exist. A nil receiver reports the default so callers need no nil check.
+func (c *Config) ServeMetricsOnTransportPort() bool {
+	if c == nil || c.MetricsOnTransportPort == nil {
+		return DefaultMetricsOnTransportPort
+	}
+	return *c.MetricsOnTransportPort
 }
 
 // GetSamplingRateFloat parses the SamplingRate string and returns it as float64.
@@ -153,22 +219,6 @@ func (c *Config) SetSamplingRateFromFloat(rate float64) {
 // DefaultServiceNamePrefix is prepended to the workload name when deriving the
 // OTel service name automatically (e.g. "thv-fetch", "thv-github").
 const DefaultServiceNamePrefix = "thv-"
-
-// DefaultConfig returns a default telemetry configuration.
-func DefaultConfig() Config {
-	return Config{
-		ServiceName:                 "",     // empty — resolved at runtime from the workload name
-		ServiceVersion:              "",     // resolved at runtime in NewProvider()
-		TracingEnabled:              true,   // Enable tracing by default if endpoint is configured
-		MetricsEnabled:              true,   // Enable metrics by default if endpoint is configured
-		SamplingRate:                "0.05", // 5% sampling by default
-		Headers:                     make(map[string]string),
-		Insecure:                    false,
-		EnablePrometheusMetricsPath: false,      // No metrics endpoint by default
-		EnvironmentVariables:        []string{}, // No environment variables by default
-		UseLegacyAttributes:         true,       // Dual emission for backward compat
-	}
-}
 
 // MaybeMakeConfig creates a new telemetry configuration from the given values.
 // It may return nil if no telemetry is configured.
@@ -271,7 +321,11 @@ func NewProvider(ctx context.Context, config Config, extraProcessors ...sdktrace
 		providers.WithMetricsEnabled(config.MetricsEnabled),
 		providers.WithSamplingRate(config.GetSamplingRateFloat()),
 		providers.WithEnablePrometheusMetricsPath(config.EnablePrometheusMetricsPath),
-		providers.WithCustomAttributes(config.CustomAttributes),
+		providers.WithCustomAttributes(mergeRegisteredResourceAttributes(config.CustomAttributes)),
+	}
+	if config.SampleUnsampledParents {
+		telemetryOptions = append(telemetryOptions,
+			providers.WithSampler(unsampledParentSampler(config.GetSamplingRateFloat())))
 	}
 
 	// Merge globally registered processors (self-registered by integrations such
@@ -287,6 +341,71 @@ func NewProvider(ctx context.Context, config Config, extraProcessors ...sdktrace
 	}
 
 	return setGlobalProvidersAndReturn(telemetryProviders, config)
+}
+
+// NewProviderFromOTel wraps tracer and meter providers the caller already built
+// and owns, so a host that runs its own telemetry stack (its own exporters,
+// Prometheus endpoint and process-wide providers) can hand ToolHive components
+// a Provider without a second set of exporters. A host holding a
+// toolhive-core CompositeProvider passes its TracerProvider() and
+// MeterProvider().
+//
+// Unlike NewProvider, it neither builds exporters nor installs the global
+// tracer, meter or propagator. The returned Provider carries no Prometheus
+// handler, so consumers that start a metrics listener from it (such as the
+// vMCP server's diagnostics listener) start none; the caller keeps serving its
+// own scrape endpoint. Shutdown is a no-op: the caller shuts the providers
+// down.
+//
+// The providers already carry the exporters and resource, so the Config
+// fields that build them (ServiceName, Endpoint, SamplingRate,
+// CustomAttributes, EnablePrometheusMetricsPath and the like) are ignored here.
+// Only the settings the request middleware reads, UseLegacyAttributes and
+// EnvironmentVariables, take effect.
+//
+// Because the process-wide OpenTelemetry state is left untouched, the caller
+// must install its own global TextMapPropagator (TraceContext and Baggage)
+// and, to record vMCP's backend metrics, its own global MeterProvider before
+// constructing vMCP components. The HTTP middleware and the vMCP backend
+// client read otel.GetTextMapPropagator(), and the backend telemetry reads
+// otel.GetMeterProvider(). Without them, inbound trace context is dropped,
+// backend spans start new traces, and those metrics are not recorded.
+//
+// tracerProvider and meterProvider must be non-nil; a nil one panics.
+func NewProviderFromOTel(
+	config Config, tracerProvider trace.TracerProvider, meterProvider metric.MeterProvider,
+) *Provider {
+	if tracerProvider == nil || meterProvider == nil {
+		panic("telemetry: NewProviderFromOTel requires non-nil tracer and meter providers")
+	}
+	return &Provider{
+		config:         config,
+		tracerProvider: tracerProvider,
+		meterProvider:  meterProvider,
+	}
+}
+
+// unsampledParentSampler follows a remote parent marked as sampled, as the
+// default sampler does, but samples a request under a remote parent marked as
+// not sampled at rate, as it samples a request without a parent.
+func unsampledParentSampler(rate float64) sdktrace.Sampler {
+	ratio := sdktrace.TraceIDRatioBased(rate)
+	return sdktrace.ParentBased(ratio, sdktrace.WithRemoteParentNotSampled(ratio))
+}
+
+// mergeRegisteredResourceAttributes overlays the caller's custom attributes on
+// top of any registered via RegisterResourceAttributes, so an explicitly
+// configured attribute always wins over one a self-registered integration
+// supplied as a default. The caller's map is never mutated.
+func mergeRegisteredResourceAttributes(configured map[string]string) map[string]string {
+	registered := RegisteredResourceAttributes()
+	if len(registered) == 0 {
+		return configured
+	}
+	merged := make(map[string]string, len(registered)+len(configured))
+	maps.Copy(merged, registered)
+	maps.Copy(merged, configured)
+	return merged
 }
 
 // setGlobalProvidersAndReturn sets the global providers for OTEL and returns the providers
@@ -340,6 +459,19 @@ func (p *Provider) MeterProvider() metric.MeterProvider {
 // Returns nil if no metrics port is configured.
 func (p *Provider) PrometheusHandler() http.Handler {
 	return p.prometheusHandler
+}
+
+// PrometheusPort returns the configured diagnostics port for the Prometheus
+// /metrics endpoint. Zero means unset; see diagnostics.ResolvePort.
+func (p *Provider) PrometheusPort() int {
+	return p.config.PrometheusPort
+}
+
+// ServeMetricsOnTransportPort reports whether this provider's configuration also
+// wants /metrics on the main transport port. Resolves the unset case against the
+// current default; see Config.ServeMetricsOnTransportPort.
+func (p *Provider) ServeMetricsOnTransportPort() bool {
+	return p.config.ServeMetricsOnTransportPort()
 }
 
 // validateOtelConfig validates the otel configuration

@@ -59,6 +59,12 @@ func testSkillClientIntegrations() []clientAppConfig {
 			SkillsProjectPath: []string{".factory", "skills"},
 		},
 		{
+			ClientType:        Pi,
+			SupportsSkills:    true,
+			SkillsGlobalPath:  []string{".pi", "agent", "skills"},
+			SkillsProjectPath: []string{".pi", "skills"},
+		},
+		{
 			ClientType:        VSCode,
 			SupportsSkills:    true,
 			SkillsGlobalPath:  []string{".copilot", "skills"},
@@ -95,12 +101,6 @@ func testSkillClientIntegrations() []clientAppConfig {
 			SkillsProjectPath: []string{".kiro", "skills"},
 		},
 		{
-			ClientType:        RooCode,
-			SupportsSkills:    true,
-			SkillsGlobalPath:  []string{".roo", "skills"},
-			SkillsProjectPath: []string{".roo", "skills"},
-		},
-		{
 			ClientType:        Cline,
 			SupportsSkills:    true,
 			SkillsGlobalPath:  []string{".cline", "skills"},
@@ -127,7 +127,7 @@ func testSkillClientIntegrations() []clientAppConfig {
 		{
 			ClientType:        Antigravity,
 			SupportsSkills:    true,
-			SkillsGlobalPath:  []string{".agents", "skills"},
+			SkillsGlobalPath:  []string{".gemini", "config", "skills"},
 			SkillsProjectPath: []string{".agents", "skills"},
 		},
 		{
@@ -165,11 +165,11 @@ func TestSupportsSkills(t *testing.T) {
 		{name: "VSCode supports skills", client: VSCode, expected: true},
 		{name: "VSCodeInsider supports skills", client: VSCodeInsider, expected: true},
 		{name: "Factory supports skills", client: Factory, expected: true},
+		{name: "Pi supports skills", client: Pi, expected: true},
 		{name: "Goose supports skills", client: Goose, expected: true},
 		{name: "GeminiCli supports skills", client: GeminiCli, expected: true},
 		{name: "AmpCli supports skills", client: AmpCli, expected: true},
 		{name: "Kiro supports skills", client: Kiro, expected: true},
-		{name: "RooCode supports skills", client: RooCode, expected: true},
 		{name: "Cline supports skills", client: Cline, expected: true},
 		{name: "Windsurf supports skills", client: Windsurf, expected: true},
 		{name: "MistralVibe supports skills", client: MistralVibe, expected: true},
@@ -193,7 +193,7 @@ func TestListSkillSupportingClients(t *testing.T) {
 	clients := cm.ListSkillSupportingClients()
 
 	// Should include AmpCli, Antigravity, ClaudeCode, Cline, Codex, Cursor, Factory, GeminiCli, Goose, Kiro, KimiCli,
-	// MistralVibe, OpenCode, RooCode, Trae, VSCode, VSCodeInsider, Windsurf, and our test-only no-paths-client
+	// MistralVibe, OpenCode, Pi, Trae, VSCode, VSCodeInsider, Windsurf, and our test-only no-paths-client
 	require.Len(t, clients, 19, "unexpected number of skill-supporting clients: %v", clients)
 
 	// Verify sorted order
@@ -337,6 +337,21 @@ func TestGetSkillPath(t *testing.T) {
 			wantPath:    filepath.Join("/tmp/myproject", ".factory", "skills", "my-skill"),
 		},
 		{
+			name:      "ScopeUser Pi",
+			client:    Pi,
+			skillName: "my-skill",
+			scope:     skills.ScopeUser,
+			wantPath:  filepath.Join(testHomeDir, ".pi", "agent", "skills", "my-skill"),
+		},
+		{
+			name:        "ScopeProject Pi with explicit root",
+			client:      Pi,
+			skillName:   "my-skill",
+			scope:       skills.ScopeProject,
+			projectRoot: "/tmp/myproject",
+			wantPath:    filepath.Join("/tmp/myproject", ".pi", "skills", "my-skill"),
+		},
+		{
 			name:      "ScopeUser VSCode",
 			client:    VSCode,
 			skillName: "my-skill",
@@ -427,21 +442,6 @@ func TestGetSkillPath(t *testing.T) {
 			wantPath:    filepath.Join("/tmp/myproject", ".kiro", "skills", "my-skill"),
 		},
 		{
-			name:      "ScopeUser RooCode",
-			client:    RooCode,
-			skillName: "my-skill",
-			scope:     skills.ScopeUser,
-			wantPath:  filepath.Join(testHomeDir, ".roo", "skills", "my-skill"),
-		},
-		{
-			name:        "ScopeProject RooCode with explicit root",
-			client:      RooCode,
-			skillName:   "my-skill",
-			scope:       skills.ScopeProject,
-			projectRoot: "/tmp/myproject",
-			wantPath:    filepath.Join("/tmp/myproject", ".roo", "skills", "my-skill"),
-		},
-		{
 			name:      "ScopeUser Cline",
 			client:    Cline,
 			skillName: "my-skill",
@@ -506,7 +506,7 @@ func TestGetSkillPath(t *testing.T) {
 			client:    Antigravity,
 			skillName: "my-skill",
 			scope:     skills.ScopeUser,
-			wantPath:  filepath.Join(testHomeDir, ".agents", "skills", "my-skill"),
+			wantPath:  filepath.Join(testHomeDir, ".gemini", "config", "skills", "my-skill"),
 		},
 		{
 			name:        "ScopeProject Antigravity with explicit root",

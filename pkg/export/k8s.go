@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -60,6 +62,8 @@ func runConfigToMCPServer(config *runner.RunConfig) (*v1beta1.MCPServer, error) 
 	// Sanitize the name to be a valid Kubernetes resource name
 	name = sanitizeK8sName(name)
 
+	// PermissionProfile is deliberately not exported because the Kubernetes
+	// operator ignores spec.permissionProfile.
 	mcpServer := &v1beta1.MCPServer{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: "toolhive.stacklok.dev/v1beta1",
@@ -69,9 +73,10 @@ func runConfigToMCPServer(config *runner.RunConfig) (*v1beta1.MCPServer, error) 
 			Name: name,
 		},
 		Spec: v1beta1.MCPServerSpec{
-			Image:     config.Image,
-			Transport: string(config.Transport),
-			Args:      config.CmdArgs,
+			Image:              config.Image,
+			Transport:          string(config.Transport),
+			Args:               config.CmdArgs,
+			MaxRequestBodySize: config.MaxRequestBodySize,
 		},
 	}
 
@@ -95,10 +100,11 @@ func runConfigToMCPServer(config *runner.RunConfig) (*v1beta1.MCPServer, error) 
 	// Convert environment variables
 	if len(config.EnvVars) > 0 {
 		mcpServer.Spec.Env = make([]v1beta1.EnvVar, 0, len(config.EnvVars))
-		for key, value := range config.EnvVars {
+		// Sort by name so the same config always exports the same manifest.
+		for _, key := range slices.Sorted(maps.Keys(config.EnvVars)) {
 			mcpServer.Spec.Env = append(mcpServer.Spec.Env, v1beta1.EnvVar{
 				Name:  key,
-				Value: value,
+				Value: config.EnvVars[key],
 			})
 		}
 	}
@@ -112,16 +118,6 @@ func runConfigToMCPServer(config *runner.RunConfig) (*v1beta1.MCPServer, error) 
 				return nil, fmt.Errorf("failed to parse volume %q: %w", vol, err)
 			}
 			mcpServer.Spec.Volumes = append(mcpServer.Spec.Volumes, volume)
-		}
-	}
-
-	// Convert permission profile
-	if config.PermissionProfile != nil {
-		// For now, we export permission profiles as inline ConfigMaps would need to be created separately
-		// This is a simplified export - users may need to adjust this
-		mcpServer.Spec.PermissionProfile = &v1beta1.PermissionProfileRef{
-			Type: v1beta1.PermissionProfileTypeBuiltin,
-			Name: "none", // Default to none, user should adjust based on their needs
 		}
 	}
 
@@ -160,6 +156,8 @@ func runConfigToMCPServer(config *runner.RunConfig) (*v1beta1.MCPServer, error) 
 	// the MCPTelemetryConfig resource — create it manually and reference it.
 
 	// Note: ToolsFilter is not exported to CRD; use MCPToolConfig resource with toolConfigRef instead
+
+	mcpServer.Spec.Instructions = config.Instructions.DeepCopy()
 
 	return mcpServer, nil
 }

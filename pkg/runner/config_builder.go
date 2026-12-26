@@ -23,6 +23,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/awssts"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
+	"github.com/stacklok/toolhive/pkg/auth/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authz"
@@ -32,8 +33,8 @@ import (
 	"github.com/stacklok/toolhive/pkg/ignore"
 	"github.com/stacklok/toolhive/pkg/labels"
 	"github.com/stacklok/toolhive/pkg/mcp"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/networking"
-	"github.com/stacklok/toolhive/pkg/oauthproto/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/recovery"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/transport"
@@ -348,6 +349,14 @@ func WithNetworkIsolationExplicit(explicit bool) RunConfigBuilderOption {
 	}
 }
 
+// WithReadOnlyRootfs sets whether to mount the container's root filesystem as read-only
+func WithReadOnlyRootfs(readOnly bool) RunConfigBuilderOption {
+	return func(b *runConfigBuilder) error {
+		b.config.ReadOnlyRootfs = readOnly
+		return nil
+	}
+}
+
 // WithAllowDockerGateway sets whether to allow outbound connections to Docker gateway addresses
 func WithAllowDockerGateway(allow bool) RunConfigBuilderOption {
 	return func(b *runConfigBuilder) error {
@@ -372,6 +381,16 @@ func WithAllowedOrigins(origins []string) RunConfigBuilderOption {
 func WithTrustProxyHeaders(trust bool) RunConfigBuilderOption {
 	return func(b *runConfigBuilder) error {
 		b.config.TrustProxyHeaders = trust
+		return nil
+	}
+}
+
+// WithStrictProtocolValidation sets whether the streamable HTTP proxy rejects
+// requests carrying an unknown/unsupported MCP-Protocol-Version header with
+// HTTP 400. Default false accepts any version string.
+func WithStrictProtocolValidation(strict bool) RunConfigBuilderOption {
+	return func(b *runConfigBuilder) error {
+		b.config.StrictProtocolValidation = strict
 		return nil
 	}
 }
@@ -409,6 +428,38 @@ func WithSessionTTL(ttl time.Duration) RunConfigBuilderOption {
 			return nil
 		}
 		b.config.SessionTTL = ttl.String()
+		return nil
+	}
+}
+
+// WithMaxRequestBodySize sets the maximum inbound MCP proxy request body size in bytes.
+// Zero uses the default limit of 8 MiB. Negative values return an error.
+func WithMaxRequestBodySize(maxBytes int64) RunConfigBuilderOption {
+	return func(b *runConfigBuilder) error {
+		if maxBytes < 0 {
+			return fmt.Errorf("max-request-body-size must be non-negative, got %d", maxBytes)
+		}
+		b.config.MaxRequestBodySize = maxBytes
+		return nil
+	}
+}
+
+// WithProxyReadTimeout sets http.Server.ReadTimeout on the proxy, bounding how
+// long the server will spend reading a request (headers + body). Zero is valid
+// and means "use the proxy default" (30s). Negative values return an error.
+//
+// The value is stored as a Go duration string on RunConfig so it survives a
+// JSON/YAML round-trip; a time.Duration field would serialize as nanoseconds.
+func WithProxyReadTimeout(d time.Duration) RunConfigBuilderOption {
+	return func(b *runConfigBuilder) error {
+		if d < 0 {
+			return fmt.Errorf("proxy-read-timeout must be non-negative, got %s", d)
+		}
+		if d == 0 {
+			b.config.ProxyReadTimeout = ""
+			return nil
+		}
+		b.config.ProxyReadTimeout = d.String()
 		return nil
 	}
 }
@@ -465,6 +516,9 @@ func WithLabels(labelStrings []string) RunConfigBuilderOption {
 				slog.Warn("Skipping invalid label", "label", labelString, "error", err)
 				continue
 			}
+			if key == labels.LabelAuxiliary {
+				return fmt.Errorf("label %q is reserved for trusted auxiliary deployments", key)
+			}
 			b.config.ContainerLabels[key] = value
 		}
 
@@ -497,6 +551,21 @@ func WithAuditEnabled(enableAudit bool, auditConfigPath string) RunConfigBuilder
 		if enableAudit && auditConfigPath == "" {
 			b.config.AuditConfig = audit.DefaultConfig()
 		}
+		return nil
+	}
+}
+
+// WithTokenValidatorConfig sets a copy of the canonical OIDC token validator configuration.
+func WithTokenValidatorConfig(config *auth.TokenValidatorConfig) RunConfigBuilderOption {
+	return func(b *runConfigBuilder) error {
+		if config == nil {
+			b.config.OIDCConfig = nil
+			return nil
+		}
+
+		configCopy := *config
+		configCopy.Scopes = slices.Clone(config.Scopes)
+		b.config.OIDCConfig = &configCopy
 		return nil
 	}
 }
@@ -552,6 +621,25 @@ func WithOIDCConfig(
 	}
 }
 
+// WithOIDCRequiredSubject restricts the token "sub" claim accepted by the OIDC
+// validator: subject requires an exact match, prefix requires a prefix match.
+// Empty values apply no restriction. It must be applied after WithOIDCConfig;
+// setting a restriction when no OIDC configuration exists is an error, so a
+// subject restriction is never silently dropped.
+func WithOIDCRequiredSubject(subject, prefix string) RunConfigBuilderOption {
+	return func(b *runConfigBuilder) error {
+		if subject == "" && prefix == "" {
+			return nil
+		}
+		if b.config.OIDCConfig == nil {
+			return errors.New("OIDC subject restriction requires an OIDC configuration")
+		}
+		b.config.OIDCConfig.RequiredSubject = subject
+		b.config.OIDCConfig.RequiredSubjectPrefix = prefix
+		return nil
+	}
+}
+
 // WithTokenExchangeConfig sets the token exchange configuration
 func WithTokenExchangeConfig(config *tokenexchange.Config) RunConfigBuilderOption {
 	return func(b *runConfigBuilder) error {
@@ -596,6 +684,40 @@ func WithTelemetryConfigFromFlags(
 	return WithTelemetryConfig(config)
 }
 
+// WithMetricsOnTransportPort records whether /metrics should also be served on the
+// main transport port. Nil means the caller expressed no preference and the current
+// default applies at startup; see telemetry.DefaultMetricsOnTransportPort.
+//
+// Must be applied after the telemetry configuration; it is a no-op when telemetry is
+// disabled, since there is no config to record it on.
+func WithMetricsOnTransportPort(v *bool) RunConfigBuilderOption {
+	return func(b *runConfigBuilder) error {
+		if v == nil || b.config.TelemetryConfig == nil {
+			return nil
+		}
+		b.config.TelemetryConfig.MetricsOnTransportPort = v
+		return nil
+	}
+}
+
+// WithSampleUnsampledParents records whether a request whose incoming trace
+// context marks its parent as not sampled is sampled at the configured rate;
+// see telemetry.Config.SampleUnsampledParents.
+//
+// Must be applied after the telemetry configuration; it is a no-op when telemetry is
+// disabled, since there is no config to record it on. The proxy started by thv run
+// builds its provider from the telemetry middleware parameters, so the CLI also sets
+// the value on the config it passes to WithMiddlewareFromFlags.
+func WithSampleUnsampledParents(v bool) RunConfigBuilderOption {
+	return func(b *runConfigBuilder) error {
+		if b.config.TelemetryConfig == nil {
+			return nil
+		}
+		b.config.TelemetryConfig.SampleUnsampledParents = v
+		return nil
+	}
+}
+
 // WithTelemetryConfig sets the telemetry configuration
 func WithTelemetryConfig(config *telemetry.Config) RunConfigBuilderOption {
 	return func(b *runConfigBuilder) error {
@@ -630,6 +752,21 @@ func WithToolsOverride(toolOverride map[string]ToolOverride) RunConfigBuilderOpt
 	}
 }
 
+// WithInstructions sets the instructions the server returns in its initialize
+// and server/discover results. A nil cfg leaves them as the server sends them.
+func WithInstructions(cfg *instructions.Config) RunConfigBuilderOption {
+	return func(b *runConfigBuilder) error {
+		if cfg == nil {
+			return nil
+		}
+		if err := cfg.Validate(); err != nil {
+			return err
+		}
+		b.config.Instructions = cfg
+		return nil
+	}
+}
+
 // WithIgnoreConfig sets the ignore configuration
 func WithIgnoreConfig(ignoreConfig *ignore.Config) RunConfigBuilderOption {
 	return func(b *runConfigBuilder) error {
@@ -656,20 +793,52 @@ func WithMiddlewareFromFlags(
 		var middlewareConfigs []types.MiddlewareConfig
 
 		// NOTE: order matters here. Specifically, these routines use append
-		// to add new middleware configs, but once these routines are called,
-		// inside the proxy, they are applied in reverse order, so the first
-		// being added here is effectively the last being called at HTTP
-		// request time.
+		// to add new middleware configs. The proxy wraps the handler in
+		// reverse slice order (see applyMiddlewares), so the first entry
+		// added here is the OUTERMOST wrapper and runs first at HTTP request
+		// time; the last entry runs closest to the handler.
 		//
 		// We should avoid doing this and a better pattern would be to let the
 		// actual proxy determine the order of application of middlewares, since
 		// the types of middleware are known at compile time.
 
+		// Audit middleware (if enabled) goes first so it is the outermost
+		// wrapper after the body-limit prepended in runner.Run: every request
+		// that passes the size cap produces an audit event no matter which
+		// middleware rejects it — authentication (401), webhook denials, and
+		// authorization (403, outcome "denied") included. Identity and parsed
+		// MCP data are read back from the inner auth/parser middlewares via
+		// the holder carriers (auth.IdentityHolder, mcp.ParsedRequestHolder).
+		middlewareConfigs = addAuditMiddleware(middlewareConfigs, enableAudit, auditConfigPath, serverName, transportType)
+
 		// Add tool filter middlewares
 		middlewareConfigs = addToolFilterMiddlewares(middlewareConfigs, toolsFilter, toolsOverride)
 
 		// Add core middlewares (always present)
-		middlewareConfigs = addCoreMiddlewares(middlewareConfigs, oidcConfig, tokenExchangeConfig, disableUsageMetrics)
+		embeddedAuthServerIssuer := func() string {
+			if b.config.EmbeddedAuthServerConfig != nil {
+				return b.config.EmbeddedAuthServerConfig.Issuer
+			}
+			return ""
+		}()
+		middlewareConfigs = addCoreMiddlewares(
+			middlewareConfigs,
+			oidcConfig,
+			tokenExchangeConfig,
+			embeddedAuthServerIssuer,
+			disableUsageMetrics,
+		)
+
+		// Add the instructions middleware inside the MCP parser that
+		// addCoreMiddlewares added, as PopulateMiddlewareConfigs does. It reads
+		// the RunConfig's Instructions and ProxyMode, so WithInstructions and
+		// WithProxyMode must come first.
+		var err error
+		middlewareConfigs, err = addInstructionsMiddleware(middlewareConfigs, b.config.Instructions,
+			types.EffectiveProxyMode(types.TransportType(transportType), b.config.ProxyMode))
+		if err != nil {
+			return err
+		}
 
 		// NOTE: Header forward middleware is NOT added here because secret-backed
 		// headers are not yet resolved at builder time. It is added in Runner.Run()
@@ -680,11 +849,10 @@ func WithMiddlewareFromFlags(
 		//
 		// NOTE: addCoreMiddlewares also injects usage metrics before webhook insertion here,
 		// which differs slightly from PopulateMiddlewareConfigs where usage metrics is added
-		// after webhooks. This is currently benign because usage metrics does not depend on
-		// webhook state, and the broader ordering TODO remains to unify these paths.
+		// after webhooks. Mutating webhooks cannot change the JSON-RPC method, so both
+		// paths count the same tool calls. The broader ordering TODO remains to unify these paths.
 
 		// Add Mutating webhooks before Validating webhooks
-		var err error
 		middlewareConfigs, err = addMutatingWebhookMiddleware(middlewareConfigs, b.config)
 		if err != nil {
 			return err
@@ -696,16 +864,19 @@ func WithMiddlewareFromFlags(
 			return err
 		}
 
-		// Add optional middlewares
+		// Add optional middlewares. Audit was added at the top of the chain
+		// so authorization denials (403) still produce an audit event with
+		// outcome "denied".
 		middlewareConfigs = addTelemetryMiddleware(middlewareConfigs, telemetryConfig, serverName, transportType)
 		var authzErr error
 		middlewareConfigs, authzErr = addAuthzMiddleware(middlewareConfigs, authzConfigPath, b.config.EmbeddedAuthServerConfig)
 		if authzErr != nil {
 			return authzErr
 		}
-		middlewareConfigs = addAuditMiddleware(middlewareConfigs, enableAudit, auditConfigPath, serverName, transportType)
 
-		// Add recovery middleware (always present, added last to be outermost wrapper)
+		// Add recovery middleware (always present, added last so it is the
+		// innermost wrapper, executing closest to the handler — matching
+		// PopulateMiddlewareConfigs)
 		middlewareConfigs = addRecoveryMiddleware(middlewareConfigs)
 
 		// Set the populated middleware configs
@@ -810,11 +981,13 @@ func addCoreMiddlewares(
 	middlewareConfigs []types.MiddlewareConfig,
 	oidcConfig *auth.TokenValidatorConfig,
 	tokenExchangeConfig *tokenexchange.Config,
+	embeddedAuthServerIssuer string,
 	disableUsageMetrics bool,
 ) []types.MiddlewareConfig {
 	// Authentication middleware (always present)
 	authParams := auth.MiddlewareParams{
-		OIDCConfig: oidcConfig,
+		OIDCConfig:               oidcConfig,
+		EmbeddedAuthServerIssuer: embeddedAuthServerIssuer,
 	}
 	if authConfig, err := types.NewMiddlewareConfig(auth.MiddlewareType, authParams); err == nil {
 		middlewareConfigs = append(middlewareConfigs, *authConfig)
@@ -939,9 +1112,10 @@ func addAuditMiddleware(
 	return middlewareConfigs
 }
 
-// addRecoveryMiddleware adds recovery middleware (always present, added last to be outermost wrapper)
-// Middleware is applied in reverse order, so adding last means it executes first
-// and catches panics from all other middleware and handlers.
+// addRecoveryMiddleware adds recovery middleware (always present, added last).
+// The proxy wraps the handler in reverse slice order, so the last entry is the
+// INNERMOST wrapper: it catches panics from the handler itself, but not from
+// middleware added earlier in the slice (which wrap it).
 func addRecoveryMiddleware(middlewareConfigs []types.MiddlewareConfig) []types.MiddlewareConfig {
 	recoveryConfig, err := types.NewMiddlewareConfig(recovery.MiddlewareType, nil)
 	if err != nil {
@@ -1024,6 +1198,10 @@ func internalRunConfigBuilder(
 			scopes = registration.DefaultScopes
 		}
 		b.config.OIDCConfig.Scopes = scopes
+	}
+
+	if err := canonicalizeOIDCMiddlewareConfig(b.config); err != nil {
+		return nil, fmt.Errorf("invalid OIDC middleware configuration: %w", err)
 	}
 
 	// When using the CLI validation strategy, this is where the prompting for
@@ -1123,10 +1301,11 @@ func (b *runConfigBuilder) validateConfig(imageMetadata *regtypes.ImageMetadata)
 
 	// Load or default the permission profile
 	// NOTE: This must be done before processing volume mounts
-	c.PermissionProfile, err = b.loadPermissionProfile(imageMetadata)
+	permissionProfile, err := b.loadPermissionProfile(imageMetadata)
 	if err != nil {
 		return err
 	}
+	c.PermissionProfile = clonePermissionProfile(permissionProfile)
 
 	// Apply network mode to permission profile if specified
 	if b.networkMode != "" {
@@ -1145,6 +1324,14 @@ func (b *runConfigBuilder) validateConfig(imageMetadata *regtypes.ImageMetadata)
 	// permission-profile file rather than the --network flag.
 	if err = b.reconcileNetworkIsolation(); err != nil {
 		return err
+	}
+	// Warn where the user is: the deploy-time warning lands in the detached
+	// runner's log. A nil network profile is left out, since only the Squid
+	// backend treats it as allow-all, and so are remote servers, which have no
+	// egress proxy.
+	if c.IsolateNetwork && c.RemoteURL == "" && c.PermissionProfile != nil &&
+		networking.AllowsAnyHost(c.PermissionProfile.Network) {
+		slog.Warn(networking.AnyHostWarning, "workload", c.Name)
 	}
 
 	// Process volume mounts
@@ -1255,11 +1442,15 @@ func (b *runConfigBuilder) reconcileNetworkIsolation() error {
 
 	// host (or other non-bridge) is less restrictive than isolation, so dropping
 	// it reduces confinement. Fail fast when it was explicitly requested.
+	//
+	// The mode may come from --permission-profile rather than --network, so the
+	// message names the resolved mode instead of assuming a flag the user may
+	// never have passed. See #5794 review discussion.
 	if b.isolateNetworkExplicit {
 		return fmt.Errorf(
-			"network isolation cannot be enforced with --network %s: "+
-				"drop --network %s to keep enforced isolation, or pass --isolate-network=false to keep %s networking",
-			mode, mode, mode)
+			"network isolation cannot be enforced with the resolved network mode %q: "+
+				"use a bridge network mode to keep enforced isolation, or pass --isolate-network=false to keep %q networking",
+			mode, mode)
 	}
 
 	c.IsolateNetwork = false
@@ -1296,6 +1487,37 @@ func (b *runConfigBuilder) loadPermissionProfile(imageMetadata *regtypes.ImageMe
 	// If no metadata is available, use the network permission profile as default.
 	slog.Debug("Using default permission profile", "profile", permissions.ProfileNetwork)
 	return permissions.BuiltinNetworkProfile(), nil
+}
+
+// clonePermissionProfile returns a deep copy that the builder can safely mutate.
+func clonePermissionProfile(profile *permissions.Profile) *permissions.Profile {
+	if profile == nil {
+		return nil
+	}
+
+	cloned := *profile
+	cloned.Read = slices.Clone(profile.Read)
+	cloned.Write = slices.Clone(profile.Write)
+
+	if profile.Network != nil {
+		network := *profile.Network
+		cloned.Network = &network
+
+		if profile.Network.Outbound != nil {
+			outbound := *profile.Network.Outbound
+			outbound.AllowHost = slices.Clone(profile.Network.Outbound.AllowHost)
+			outbound.AllowPort = slices.Clone(profile.Network.Outbound.AllowPort)
+			network.Outbound = &outbound
+		}
+
+		if profile.Network.Inbound != nil {
+			inbound := *profile.Network.Inbound
+			inbound.AllowHost = slices.Clone(profile.Network.Inbound.AllowHost)
+			network.Inbound = &inbound
+		}
+	}
+
+	return &cloned
 }
 
 // processVolumeMounts processes volume mounts and adds them to the permission profile

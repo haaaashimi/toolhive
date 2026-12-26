@@ -63,6 +63,7 @@ func TestAuthzCallGate(t *testing.T) {
 		// no ParsedMCPRequest in context (unparsable body / batch).
 		parsed       *mcpparser.ParsedMCPRequest
 		core         *gateFakeCore
+		optimizer    bool
 		wantDenial   bool
 		wantMessage  string
 		wantMethod   string // Check* method the gate must have invoked ("" = none)
@@ -110,6 +111,41 @@ func TestAuthzCallGate(t *testing.T) {
 			wantMethod: "tools/call",
 		},
 		{
+			name:      "optimizer on: find_tool admitted without consulting admission",
+			parsed:    &mcpparser.ParsedMCPRequest{Method: "tools/call", ResourceID: "find_tool"},
+			core:      &gateFakeCore{toolErr: deny},
+			optimizer: true,
+		},
+		{
+			name:      "optimizer on: call_tool admitted without consulting admission",
+			parsed:    &mcpparser.ParsedMCPRequest{Method: "tools/call", ResourceID: "call_tool"},
+			core:      &gateFakeCore{toolErr: deny},
+			optimizer: true,
+		},
+		{
+			name: "optimizer on: other tools are still checked",
+			parsed: &mcpparser.ParsedMCPRequest{
+				Method: "tools/call", ResourceID: "secret-tool",
+			},
+			core:         &gateFakeCore{toolErr: deny},
+			optimizer:    true,
+			wantDenial:   true,
+			wantMessage:  vmcp.DenyMessageToolCall,
+			wantMethod:   "tools/call",
+			wantResource: "secret-tool",
+		},
+		{
+			name: "optimizer off: find_tool is checked like any tool",
+			parsed: &mcpparser.ParsedMCPRequest{
+				Method: "tools/call", ResourceID: "find_tool",
+			},
+			core:         &gateFakeCore{toolErr: deny},
+			wantDenial:   true,
+			wantMessage:  vmcp.DenyMessageToolCall,
+			wantMethod:   "tools/call",
+			wantResource: "find_tool",
+		},
+		{
 			name: "resources/read denied returns 403 denial",
 			parsed: &mcpparser.ParsedMCPRequest{
 				Method: "resources/read", ResourceID: "file://secret",
@@ -141,16 +177,27 @@ func TestAuthzCallGate(t *testing.T) {
 
 			// Build the context per-subtest from t.Context() (our test convention),
 			// injecting the parsed request as the parsing middleware would.
-			ctx := t.Context()
+			// The audit middleware wraps the gate and injects a denial marker.
+			marker := &mcpparser.AuthzDenialMarker{}
+			ctx := mcpparser.WithAuthzDenialMarker(t.Context(), marker)
 			if tt.parsed != nil {
 				ctx = context.WithValue(ctx, mcpparser.MCPRequestContextKey, tt.parsed)
 			}
 
 			s := &Server{core: tt.core}
+			if tt.optimizer {
+				s.optimizerFactory = stubOptimizerFactory
+			}
 			gate := s.authzCallGate()
 
 			denial := gate(ctx, nil)
 
+			if tt.wantDenial {
+				assert.Equal(t, mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonPolicyDenied}, *marker,
+					"a policy denial is marked for the audit middleware")
+			} else {
+				assert.False(t, marker.Denied, "an admitted request is not marked")
+			}
 			if tt.wantDenial {
 				require.NotNil(t, denial, "expected a denial")
 				assert.Equal(t, mcpparser.JSONRPCCodeDenied, denial.Code, "denial code must be 403")

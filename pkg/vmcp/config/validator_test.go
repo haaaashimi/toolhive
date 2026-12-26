@@ -12,7 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/authserver"
+	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	thvjson "github.com/stacklok/toolhive/pkg/json"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
@@ -188,6 +190,108 @@ func TestValidator_ValidateIncomingAuth(t *testing.T) {
 			wantErr: true,
 			errMsg:  "issuer is required",
 		},
+		{
+			name: "valid OIDC auth with absolute caBundlePath",
+			auth: &IncomingAuthConfig{
+				Type: "oidc",
+				OIDC: &OIDCConfig{
+					Issuer:       "https://example.com",
+					Audience:     "vmcp",
+					CABundlePath: "/config/certs/example-ca/ca.crt",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "OIDC rejects relative caBundlePath",
+			auth: &IncomingAuthConfig{
+				Type: "oidc",
+				OIDC: &OIDCConfig{
+					Issuer:       "https://example.com",
+					Audience:     "vmcp",
+					CABundlePath: "certs/ca.crt",
+				},
+			},
+			wantErr: true,
+			errMsg:  "caBundlePath must be an absolute path",
+		},
+		{
+			name: "OIDC rejects caBundlePath with path traversal",
+			auth: &IncomingAuthConfig{
+				Type: "oidc",
+				OIDC: &OIDCConfig{
+					Issuer:       "https://example.com",
+					Audience:     "vmcp",
+					CABundlePath: "/config/certs/../../etc/passwd",
+				},
+			},
+			wantErr: true,
+			errMsg:  "caBundlePath contains invalid path characters",
+		},
+		{
+			name: "OIDC rejects caBundlePath with null byte",
+			auth: &IncomingAuthConfig{
+				Type: "oidc",
+				OIDC: &OIDCConfig{
+					Issuer:       "https://example.com",
+					Audience:     "vmcp",
+					CABundlePath: "/config/certs/ca\x00.crt",
+				},
+			},
+			wantErr: true,
+			errMsg:  "caBundlePath contains invalid path characters",
+		},
+		{
+			name: "valid OIDC auth with absolute jwksAuthTokenPath",
+			auth: &IncomingAuthConfig{
+				Type: "oidc",
+				OIDC: &OIDCConfig{
+					Issuer:            "https://example.com",
+					Audience:          "vmcp",
+					JWKSAuthTokenPath: "/var/run/secrets/kubernetes.io/serviceaccount/token",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "OIDC rejects relative jwksAuthTokenPath",
+			auth: &IncomingAuthConfig{
+				Type: "oidc",
+				OIDC: &OIDCConfig{
+					Issuer:            "https://example.com",
+					Audience:          "vmcp",
+					JWKSAuthTokenPath: "token",
+				},
+			},
+			wantErr: true,
+			errMsg:  "jwksAuthTokenPath must be an absolute path",
+		},
+		{
+			name: "OIDC rejects jwksAuthTokenPath with path traversal",
+			auth: &IncomingAuthConfig{
+				Type: "oidc",
+				OIDC: &OIDCConfig{
+					Issuer:            "https://example.com",
+					Audience:          "vmcp",
+					JWKSAuthTokenPath: "/var/run/../../etc/passwd",
+				},
+			},
+			wantErr: true,
+			errMsg:  "jwksAuthTokenPath contains invalid path characters",
+		},
+		{
+			name: "OIDC rejects jwksAuthTokenPath with null byte",
+			auth: &IncomingAuthConfig{
+				Type: "oidc",
+				OIDC: &OIDCConfig{
+					Issuer:            "https://example.com",
+					Audience:          "vmcp",
+					JWKSAuthTokenPath: "/var/run/tok\x00en",
+				},
+			},
+			wantErr: true,
+			errMsg:  "jwksAuthTokenPath contains invalid path characters",
+		},
 	}
 
 	for _, tt := range tests {
@@ -206,6 +310,49 @@ func TestValidator_ValidateIncomingAuth(t *testing.T) {
 					t.Errorf("validateIncomingAuth() error message = %v, want to contain %v", err.Error(), tt.errMsg)
 				}
 			}
+		})
+	}
+}
+
+func TestValidateOIDCFilePaths(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		oidc   *OIDCConfig
+		errMsg string
+	}{
+		{name: "nil config", oidc: nil},
+		{name: "no paths set", oidc: &OIDCConfig{}},
+		{
+			name: "absolute paths",
+			oidc: &OIDCConfig{
+				CABundlePath:      "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+				JWKSAuthTokenPath: "/var/run/secrets/kubernetes.io/serviceaccount/token",
+			},
+		},
+		{
+			name:   "relative caBundlePath",
+			oidc:   &OIDCConfig{CABundlePath: "ca.crt"},
+			errMsg: "incomingAuth.oidc.caBundlePath must be an absolute path",
+		},
+		{
+			name:   "relative jwksAuthTokenPath",
+			oidc:   &OIDCConfig{JWKSAuthTokenPath: "token"},
+			errMsg: "incomingAuth.oidc.jwksAuthTokenPath must be an absolute path",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateOIDCFilePaths(tt.oidc)
+			if tt.errMsg == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.errMsg)
 		})
 	}
 }
@@ -446,6 +593,36 @@ func TestValidator_ValidateOutgoingAuth(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "discovered marker accepted per backend in discovered mode",
+			auth: &OutgoingAuthConfig{
+				Source: "discovered",
+				Backends: map[string]*authtypes.BackendAuthStrategy{
+					"github": {Type: authtypes.StrategyTypeDiscovered},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "discovered marker rejected in inline mode",
+			auth: &OutgoingAuthConfig{
+				Source: "inline",
+				Backends: map[string]*authtypes.BackendAuthStrategy{
+					"github": {Type: authtypes.StrategyTypeDiscovered},
+				},
+			},
+			wantErr: true,
+			errMsg:  `requires outgoingAuth.source "discovered"`,
+		},
+		{
+			name: "discovered marker rejected as default",
+			auth: &OutgoingAuthConfig{
+				Source:  "discovered",
+				Default: &authtypes.BackendAuthStrategy{Type: authtypes.StrategyTypeDiscovered},
+			},
+			wantErr: true,
+			errMsg:  "outgoingAuth.default: type must be one of",
+		},
 	}
 
 	for _, tt := range tests {
@@ -541,6 +718,89 @@ func TestValidator_ValidateAggregation(t *testing.T) {
 			wantErr: true,
 			errMsg:  "tool overrides are required",
 		},
+		{
+			// Omitted defaultToolVisibility keeps pre-existing configs valid.
+			name: "unset defaultToolVisibility is valid",
+			agg: &AggregationConfig{
+				ConflictResolution:       vmcp.ConflictStrategyPrefix,
+				ConflictResolutionConfig: &ConflictResolutionConfig{PrefixFormat: "{workload}_"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "defaultToolVisibility deny is valid",
+			agg: &AggregationConfig{
+				ConflictResolution:       vmcp.ConflictStrategyPrefix,
+				ConflictResolutionConfig: &ConflictResolutionConfig{PrefixFormat: "{workload}_"},
+				DefaultToolVisibility:    DefaultToolVisibilityDeny,
+			},
+			wantErr: false,
+		},
+		{
+			name: "defaultToolVisibility allow is valid",
+			agg: &AggregationConfig{
+				ConflictResolution:       vmcp.ConflictStrategyPrefix,
+				ConflictResolutionConfig: &ConflictResolutionConfig{PrefixFormat: "{workload}_"},
+				DefaultToolVisibility:    DefaultToolVisibilityAllow,
+			},
+			wantErr: false,
+		},
+		{
+			// The CLI path has no admission webhook, so a typo must be rejected here
+			// rather than silently falling back to advertise-everything.
+			name: "defaultToolVisibility rejects an unknown value",
+			agg: &AggregationConfig{
+				ConflictResolution:       vmcp.ConflictStrategyPrefix,
+				ConflictResolutionConfig: &ConflictResolutionConfig{PrefixFormat: "{workload}_"},
+				DefaultToolVisibility:    "denied",
+			},
+			wantErr: true,
+			errMsg:  "defaultToolVisibility must be one of",
+		},
+		{
+			// An unlisted priority backend can win a conflict and then be withheld,
+			// hiding the tool from every backend that offered it.
+			name: "deny with priority rejects an unlisted priorityOrder entry",
+			agg: &AggregationConfig{
+				ConflictResolution: vmcp.ConflictStrategyPriority,
+				ConflictResolutionConfig: &ConflictResolutionConfig{
+					PriorityOrder: []string{"github", "jira"},
+				},
+				Tools:                 []*WorkloadToolConfig{{Workload: "github"}},
+				DefaultToolVisibility: DefaultToolVisibilityDeny,
+			},
+			wantErr: true,
+			errMsg:  `priorityOrder entry "jira" has no tools entry`,
+		},
+		{
+			name: "deny with priority accepts a fully listed priorityOrder",
+			agg: &AggregationConfig{
+				ConflictResolution: vmcp.ConflictStrategyPriority,
+				ConflictResolutionConfig: &ConflictResolutionConfig{
+					PriorityOrder: []string{"github", "jira"},
+				},
+				Tools: []*WorkloadToolConfig{
+					{Workload: "github"},
+					{Workload: "jira"},
+				},
+				DefaultToolVisibility: DefaultToolVisibilityDeny,
+			},
+			wantErr: false,
+		},
+		{
+			// Under allow the unlisted winner is still advertised, so the
+			// combination is harmless and must stay valid.
+			name: "allow with priority permits an unlisted priorityOrder entry",
+			agg: &AggregationConfig{
+				ConflictResolution: vmcp.ConflictStrategyPriority,
+				ConflictResolutionConfig: &ConflictResolutionConfig{
+					PriorityOrder: []string{"github", "jira"},
+				},
+				Tools:                 []*WorkloadToolConfig{{Workload: "github"}},
+				DefaultToolVisibility: DefaultToolVisibilityAllow,
+			},
+			wantErr: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -589,6 +849,28 @@ func TestValidator_ValidateCompositeTools(t *testing.T) {
 							Type: "tool",
 							Tool: "github.merge_pr",
 						},
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "valid composite tool with annotations",
+			tools: []CompositeToolConfig{
+				{
+					Name:        "report_workflow",
+					Description: "Read-only report workflow",
+					Timeout:     Duration(30 * time.Minute),
+					Steps: []WorkflowStepConfig{
+						{
+							ID:   "fetch",
+							Type: "tool",
+							Tool: "github.get_pr",
+						},
+					},
+					Annotations: &ToolAnnotationsOverride{
+						Title:        ptrTo("Report Workflow"),
+						ReadOnlyHint: ptrTo(true),
 					},
 				},
 			},
@@ -963,6 +1245,105 @@ func TestValidator_ValidateFailureHandling(t *testing.T) {
 	}
 }
 
+func TestValidator_ValidateOperationalTimeouts(t *testing.T) {
+	t.Parallel()
+
+	const (
+		def      = Duration(30 * time.Second)
+		fiveSec  = Duration(5 * time.Second)
+		tenSec   = Duration(10 * time.Second)
+		negative = Duration(-time.Second)
+	)
+
+	tests := []struct {
+		name     string
+		timeouts *TimeoutConfig
+		errMsg   string // empty means valid
+	}{
+		{name: "only default is valid", timeouts: &TimeoutConfig{Default: def}},
+		{
+			name:     "zero default is rejected",
+			timeouts: &TimeoutConfig{},
+			errMsg:   "operational.timeouts.default must be positive",
+		},
+		{
+			name:     "non-positive per-workload timeout is rejected",
+			timeouts: &TimeoutConfig{Default: def, PerWorkload: map[string]Duration{"github": 0}},
+			errMsg:   "operational.timeouts.perWorkload.github must be positive",
+		},
+		{
+			name:     "negative backendInit is rejected",
+			timeouts: &TimeoutConfig{Default: def, BackendInit: negative},
+			errMsg:   "operational.timeouts.backendInit must not be negative",
+		},
+		{
+			name:     "negative sessionInit is rejected",
+			timeouts: &TimeoutConfig{Default: def, SessionInit: negative},
+			errMsg:   "operational.timeouts.sessionInit must not be negative",
+		},
+		{
+			name:     "sessionInit shorter than backendInit is rejected",
+			timeouts: &TimeoutConfig{Default: def, BackendInit: tenSec, SessionInit: fiveSec},
+			errMsg:   "operational.timeouts.sessionInit must not be shorter than operational.timeouts.backendInit",
+		},
+		{
+			name:     "sessionInit longer than backendInit is valid",
+			timeouts: &TimeoutConfig{Default: def, BackendInit: fiveSec, SessionInit: tenSec},
+		},
+		{
+			name:     "sessionInit equal to backendInit is valid",
+			timeouts: &TimeoutConfig{Default: def, BackendInit: fiveSec, SessionInit: fiveSec},
+		},
+		{
+			name:     "sessionInit unset with backendInit set is valid",
+			timeouts: &TimeoutConfig{Default: def, BackendInit: tenSec},
+		},
+		{
+			name:     "sessionInit set with backendInit unset is valid",
+			timeouts: &TimeoutConfig{Default: def, SessionInit: fiveSec},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := NewValidator().validateOperational(&OperationalConfig{Timeouts: tt.timeouts})
+			if tt.errMsg == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.errMsg)
+		})
+	}
+}
+
+func TestValidateCodeMode(t *testing.T) {
+	t.Parallel()
+	zero, two, negative := 0, 2, -1
+	tests := []struct {
+		name    string
+		in      *CodeModeConfig
+		wantErr bool
+	}{
+		{name: "unset", in: nil},
+		{name: "maxConcurrentScripts unset", in: &CodeModeConfig{Enabled: true}},
+		{name: "zero maxConcurrentScripts removes the cap", in: &CodeModeConfig{MaxConcurrentScripts: &zero}},
+		{name: "positive maxConcurrentScripts", in: &CodeModeConfig{MaxConcurrentScripts: &two}},
+		{name: "negative maxConcurrentScripts", in: &CodeModeConfig{MaxConcurrentScripts: &negative}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateCodeMode(tt.in)
+			if tt.wantErr {
+				require.ErrorContains(t, err, "codeMode.maxConcurrentScripts must not be negative")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestValidateAuthServerIntegration(t *testing.T) {
 	t.Parallel()
 
@@ -1095,6 +1476,131 @@ func TestValidateAuthServerIntegration(t *testing.T) {
 			},
 			wantErr: true,
 			errMsg:  "at least one upstream",
+		},
+		{
+			name: "zero upstreams with SPIFFE client association",
+			cfg: &Config{
+				IncomingAuth: &IncomingAuthConfig{Type: IncomingAuthTypeOIDC, OIDC: &OIDCConfig{
+					Issuer: "http://localhost:9090", Audience: "https://my-vmcp",
+				}},
+				OutgoingAuth: &OutgoingAuthConfig{Source: "inline"},
+			},
+			rc: &authserver.RunConfig{
+				Issuer:           "http://localhost:9090",
+				AllowedAudiences: []string{"https://my-vmcp"},
+				InboundGrants: &authserver.InboundGrantsRunConfig{
+					SPIFFEClientAuth: []authserver.SPIFFEClientAuthRunConfig{{ClientID: "spiffe-client"}},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "zero upstreams with canonical token exchange and no delegate clients",
+			cfg: &Config{
+				OutgoingAuth: &OutgoingAuthConfig{Source: "inline"},
+			},
+			rc: &authserver.RunConfig{
+				Issuer: "http://localhost:9090",
+				InboundGrants: &authserver.InboundGrantsRunConfig{
+					TokenExchange: &authserver.TokenExchangeInboundGrantRunConfig{},
+				},
+			},
+			wantErr: true,
+			errMsg:  "at least one upstream",
+		},
+		{
+			name: "zero upstreams with legacy and canonical delegate clients",
+			cfg: &Config{
+				OutgoingAuth: &OutgoingAuthConfig{Source: "inline"},
+			},
+			rc: &authserver.RunConfig{
+				Issuer:          "http://localhost:9090",
+				DelegateClients: []authserver.DelegateClientRunConfig{{ClientID: "legacy-client"}},
+				InboundGrants: &authserver.InboundGrantsRunConfig{
+					TokenExchange: &authserver.TokenExchangeInboundGrantRunConfig{
+						DelegateClients: []authserver.DelegateClientRunConfig{{ClientID: "canonical-client"}},
+					},
+				},
+			},
+			wantErr: true,
+			errMsg:  "inbound grants are invalid",
+		},
+		{
+			name: "zero upstreams with delegate client",
+			cfg: &Config{
+				IncomingAuth: &IncomingAuthConfig{Type: IncomingAuthTypeOIDC, OIDC: &OIDCConfig{
+					Issuer: "http://localhost:9090", Audience: "https://my-vmcp",
+				}},
+				OutgoingAuth: &OutgoingAuthConfig{Source: "inline"},
+			},
+			rc: &authserver.RunConfig{
+				Issuer:           "http://localhost:9090",
+				AllowedAudiences: []string{"https://my-vmcp"},
+				DelegateClients:  []authserver.DelegateClientRunConfig{{ClientID: "delegate-client"}},
+			},
+			wantErr: false,
+		},
+		{
+			name: "zero upstreams with canonical delegate client",
+			cfg: &Config{
+				IncomingAuth: &IncomingAuthConfig{Type: IncomingAuthTypeOIDC, OIDC: &OIDCConfig{
+					Issuer: "http://localhost:9090", Audience: "https://my-vmcp",
+				}},
+				OutgoingAuth: &OutgoingAuthConfig{Source: "inline"},
+			},
+			rc: &authserver.RunConfig{
+				Issuer:           "http://localhost:9090",
+				AllowedAudiences: []string{"https://my-vmcp"},
+				InboundGrants: &authserver.InboundGrantsRunConfig{
+					TokenExchange: &authserver.TokenExchangeInboundGrantRunConfig{
+						DelegateClients: []authserver.DelegateClientRunConfig{{ClientID: "delegate-client"}},
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "zero upstreams with canonical JWT bearer policy",
+			cfg: &Config{
+				IncomingAuth: &IncomingAuthConfig{Type: IncomingAuthTypeOIDC, OIDC: &OIDCConfig{
+					Issuer: "http://localhost:9090", Audience: "https://my-vmcp",
+				}},
+				OutgoingAuth: &OutgoingAuthConfig{Source: "inline"},
+			},
+			rc: &authserver.RunConfig{
+				Issuer:           "http://localhost:9090",
+				AllowedAudiences: []string{"https://my-vmcp"},
+				TrustedIssuers: []tokenexchange.TrustedIssuer{{
+					Name:      "idp",
+					IssuerURL: "https://issuer.example.com",
+				}},
+				InboundGrants: &authserver.InboundGrantsRunConfig{
+					JWTBearer: &authserver.JWTBearerInboundGrantRunConfig{
+						IssuerPolicies: []authserver.JWTBearerIssuerPolicyRunConfig{{
+							IssuerRef: "idp", MaxAssertionAge: "5m",
+						}},
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "zero upstreams with JWT bearer trusted issuer",
+			cfg: &Config{
+				IncomingAuth: &IncomingAuthConfig{Type: IncomingAuthTypeOIDC, OIDC: &OIDCConfig{
+					Issuer: "http://localhost:9090", Audience: "https://my-vmcp",
+				}},
+				OutgoingAuth: &OutgoingAuthConfig{Source: "inline"},
+			},
+			rc: &authserver.RunConfig{
+				Issuer:           "http://localhost:9090",
+				AllowedAudiences: []string{"https://my-vmcp"},
+				TrustedIssuers: []tokenexchange.TrustedIssuer{{
+					IssuerURL:      "https://issuer.example.com",
+					JWTBearerGrant: &tokenexchange.JWTBearerGrantPolicy{},
+				}},
+			},
+			wantErr: false,
 		},
 		{
 			name: "v07_audience_not_in_allowed",
@@ -1237,6 +1743,34 @@ func TestValidateAuthServerIntegration(t *testing.T) {
 			errMsg:  "not found in auth server upstreams",
 		},
 		{
+			name: "upstream_callback_route_with_trailing_slash",
+			cfg: &Config{
+				IncomingAuth: &IncomingAuthConfig{
+					Type: IncomingAuthTypeOIDC,
+					OIDC: &OIDCConfig{
+						Issuer:   "http://localhost:9090",
+						Audience: "https://my-vmcp",
+					},
+				},
+				OutgoingAuth: &OutgoingAuthConfig{
+					Source: "inline",
+				},
+			},
+			rc: &authserver.RunConfig{
+				Issuer: "http://localhost:9090",
+				Upstreams: []authserver.UpstreamRunConfig{
+					{Name: "corp", Type: authserver.UpstreamProviderTypeOIDC},
+					{Name: "github", Type: authserver.UpstreamProviderTypeOAuth2,
+						OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+							RedirectURI: "http://localhost:9090/oauth/callback/github/",
+						}},
+				},
+				AllowedAudiences: []string{"https://my-vmcp"},
+			},
+			wantErr: true,
+			errMsg:  `upstream "github": the redirect URI`,
+		},
+		{
 			name: "valid_mode_b_config",
 			cfg: &Config{
 				IncomingAuth: &IncomingAuthConfig{
@@ -1340,6 +1874,21 @@ func TestValidator_ValidatePassthroughHeaders(t *testing.T) {
 			errMsg:  "X-Forwarded-For",
 		},
 		{
+			// Documented contract (virtualmcpserver-api.md): Authorization is
+			// rejected at startup. Forwarding caller-supplied credentials
+			// verbatim to every backend is a credential-leak footgun.
+			name:    "Authorization is restricted",
+			headers: []string{"authorization"},
+			wantErr: true,
+			errMsg:  "Authorization",
+		},
+		{
+			name:    "Cookie is restricted",
+			headers: []string{"Cookie"},
+			wantErr: true,
+			errMsg:  "Cookie",
+		},
+		{
 			name:    "empty string header name is rejected",
 			headers: []string{""},
 			wantErr: true,
@@ -1365,6 +1914,43 @@ func TestValidator_ValidatePassthroughHeaders(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestValidator_ValidateInstructions(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		instructions *instructions.Config
+		errMsg       string
+	}{
+		{name: "unset is valid"},
+		{name: "valid", instructions: &instructions.Config{Mode: instructions.ModePrepend, Value: "policy"}},
+		{name: "unknown mode", instructions: &instructions.Config{Mode: "after", Value: "policy"}, errMsg: "instructions: invalid instructions mode"},
+		{name: "empty value", instructions: &instructions.Config{}, errMsg: "instructions: instructions value must not be empty"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &Config{
+				Name:         "test-vmcp",
+				Group:        "test-group",
+				IncomingAuth: &IncomingAuthConfig{Type: "anonymous"},
+				OutgoingAuth: &OutgoingAuthConfig{Source: "inline"},
+				Aggregation: &AggregationConfig{
+					ConflictResolution:       vmcp.ConflictStrategyPrefix,
+					ConflictResolutionConfig: &ConflictResolutionConfig{PrefixFormat: "{workload}_"},
+				},
+				Instructions: tt.instructions,
+			}
+			err := NewValidator().Validate(cfg)
+			if tt.errMsg == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.errMsg)
 		})
 	}
 }
@@ -1500,4 +2086,112 @@ func TestValidator_ValidateStaticBackends(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateProxyTokenHeader(t *testing.T) {
+	t.Parallel()
+
+	cfgWith := func(tokenHeader, introspectionURL string, headers ...string) *Config {
+		return &Config{
+			IncomingAuth: &IncomingAuthConfig{
+				Type: IncomingAuthTypeOIDC,
+				OIDC: &OIDCConfig{
+					Issuer:           "https://team.example.com",
+					Audience:         "app-audience",
+					IntrospectionURL: introspectionURL,
+					TokenHeader:      tokenHeader,
+				},
+			},
+			PassthroughHeaders: headers,
+		}
+	}
+
+	tests := []struct {
+		name    string
+		cfg     *Config
+		wantErr string
+	}{
+		{
+			name:    "the proxy token header carries the credential, so it is not forwarded",
+			cfg:     cfgWith("Cf-Access-Jwt-Assertion", "", "Cf-Access-Jwt-Assertion"),
+			wantErr: "cannot be forwarded",
+		},
+		{
+			name:    "the passthrough comparison ignores case",
+			cfg:     cfgWith("Cf-Access-Jwt-Assertion", "", "cf-access-jwt-assertion"),
+			wantErr: "cannot be forwarded",
+		},
+		{
+			name:    "introspection cannot be combined with a proxy header",
+			cfg:     cfgWith("Cf-Access-Jwt-Assertion", "https://team.example.com/introspect"),
+			wantErr: "introspectionUrl cannot be used with tokenHeader",
+		},
+		{
+			name:    "an invalid header name is refused",
+			cfg:     cfgWith("Bad Header", ""),
+			wantErr: "not a valid HTTP header name",
+		},
+		{
+			name: "other headers are still forwarded",
+			cfg:  cfgWith("Cf-Access-Jwt-Assertion", "", "X-Env"),
+		},
+		{
+			name: "without a token header the same name is an ordinary header",
+			cfg:  cfgWith("", "", "Cf-Access-Jwt-Assertion"),
+		},
+		{
+			name: "Authorization keeps introspection available",
+			cfg:  cfgWith("Authorization", "https://team.example.com/introspect"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateProxyTokenHeader(tt.cfg)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestValidateAuthServerIntegration_ProxyTokenHeader(t *testing.T) {
+	t.Parallel()
+
+	rc := &authserver.RunConfig{
+		Issuer: "http://localhost:9090",
+		Upstreams: []authserver.UpstreamRunConfig{
+			{Name: "entra", Type: authserver.UpstreamProviderTypeOIDC},
+		},
+		AllowedAudiences: []string{"https://my-vmcp"},
+	}
+	cfgWith := func(tokenHeader string) *Config {
+		return &Config{
+			IncomingAuth: &IncomingAuthConfig{
+				Type: IncomingAuthTypeOIDC,
+				OIDC: &OIDCConfig{
+					Issuer:      "http://localhost:9090",
+					Audience:    "https://my-vmcp",
+					TokenHeader: tokenHeader,
+				},
+			},
+		}
+	}
+
+	err := ValidateAuthServerIntegration(cfgWith("Cf-Access-Jwt-Assertion"), rc)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot be used with the embedded auth server")
+
+	require.NoError(t, ValidateAuthServerIntegration(cfgWith("Authorization"), rc),
+		"an explicit Authorization header keeps the default behaviour")
+	require.NoError(t, ValidateAuthServerIntegration(cfgWith("Cf-Access-Jwt-Assertion"), nil),
+		"without the embedded auth server the token header is allowed")
+
+	// Standalone vmcp serve calls the token-header check on its own.
+	require.Error(t, ValidateAuthServerTokenHeader(cfgWith("Cf-Access-Jwt-Assertion"), rc))
+	require.NoError(t, ValidateAuthServerTokenHeader(cfgWith("Cf-Access-Jwt-Assertion"), nil))
 }

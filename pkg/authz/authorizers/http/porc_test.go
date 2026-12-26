@@ -10,6 +10,23 @@ import (
 	"github.com/stacklok/toolhive/pkg/authz/authorizers"
 )
 
+// buildPORC creates a PORC with all context options enabled.
+func buildPORC(
+	feature authorizers.MCPFeature,
+	operation authorizers.MCPOperation,
+	resourceID string,
+	claims map[string]interface{},
+	arguments map[string]interface{},
+) PORC {
+	// Use a config with all context enabled and MPE claim mapper for testing
+	contextConfig := ContextConfig{
+		IncludeArgs:      true,
+		IncludeOperation: true,
+	}
+	claimMapper := &MPEClaimMapper{}
+	return NewPORCBuilder("test", contextConfig, claimMapper).Build(feature, operation, resourceID, claims, arguments)
+}
+
 func TestBuildPORC(t *testing.T) {
 	t.Parallel()
 
@@ -61,6 +78,32 @@ func TestBuildPORC(t *testing.T) {
 			arguments: nil,
 			wantOp:    "mcp:resource:read",
 			wantRes:   "mrn:mcp:test:resource:file://data.json",
+		},
+		{
+			name:       "skill get",
+			feature:    authorizers.MCPFeatureSkill,
+			operation:  authorizers.MCPOperationGet,
+			resourceID: "mcp://example/skill",
+			claims: map[string]interface{}{
+				"sub": "user@example.com",
+			},
+			arguments: nil,
+			wantOp:    "mcp:skill:get",
+			wantRes:   "mrn:mcp:test:skill:mcp://example/skill",
+		},
+		{
+			name:       "event subscribe",
+			feature:    authorizers.MCPFeatureEvent,
+			operation:  authorizers.MCPOperationSubscribe,
+			resourceID: "clock-tick",
+			claims: map[string]interface{}{
+				"sub": "user@example.com",
+			},
+			arguments: map[string]interface{}{
+				"zone": "UTC",
+			},
+			wantOp:  "mcp:event:subscribe",
+			wantRes: "mrn:mcp:test:event:clock-tick",
 		},
 		{
 			name:       "tool list",

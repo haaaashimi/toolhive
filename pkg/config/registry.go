@@ -177,9 +177,9 @@ func isValidRegistryJSON(client *http.Client, url string) error {
 }
 
 // parseAndValidateUpstreamRegistry parses data as an UpstreamRegistry and
-// verifies that it contains at least one server or skill. If the data looks
-// like the legacy ToolHive registry format, returns an error containing the
-// migration hint message.
+// verifies that it contains at least one server, skill, or plugin. If the data
+// looks like the legacy ToolHive registry format, returns an error containing
+// the migration hint message.
 func parseAndValidateUpstreamRegistry(data []byte) error {
 	if legacyhint.Looks(data) {
 		return errors.New(legacyhint.MigrationMessage)
@@ -188,8 +188,8 @@ func parseAndValidateUpstreamRegistry(data []byte) error {
 	if err := json.Unmarshal(data, &upstream); err != nil {
 		return fmt.Errorf("invalid upstream registry format: %w", err)
 	}
-	if len(upstream.Data.Servers) == 0 && len(upstream.Data.Skills) == 0 {
-		return errors.New("upstream registry contains no servers or skills")
+	if len(upstream.Data.Servers) == 0 && len(upstream.Data.Skills) == 0 && len(upstream.Data.Plugins) == 0 {
+		return errors.New("upstream registry contains no servers, skills, or plugins")
 	}
 	return nil
 }
@@ -251,19 +251,9 @@ func setRegistryURL(provider Provider, registryURL string, allowPrivateRegistryI
 		return fmt.Errorf("failed to create HTTP client: %w", err)
 	}
 
-	// Check for private IP addresses if not allowed
-	if !allowPrivateRegistryIp {
-		_, err = registryClient.Get(registryURL)
-		if err != nil && strings.Contains(fmt.Sprint(err), networking.ErrPrivateIpAddress) {
-			return &RegistryError{
-				Type: RegistryTypeURL,
-				URL:  registryURL,
-				Err:  classifyNetworkError(err),
-			}
-		}
-	}
-
-	// Validate that the URL returns valid ToolHive registry JSON
+	// Validate that the URL returns valid ToolHive registry JSON.
+	// When allowPrivateRegistryIp is false, registryClient also rejects
+	// private IP addresses and redirects to them.
 	if err := isValidRegistryJSON(registryClient, registryURL); err != nil {
 		return &RegistryError{
 			Type: RegistryTypeURL,
@@ -375,13 +365,8 @@ func setRegistryAPI(provider Provider, apiURL string, allowPrivateRegistryIp boo
 			return fmt.Errorf("failed to create HTTP client: %w", err)
 		}
 		// Just check the base URL is accessible (don't require specific endpoints)
-		_, err = registryClient.Head(apiURL)
-		if err != nil {
-			return &RegistryError{
-				Type: RegistryTypeAPI,
-				URL:  apiURL,
-				Err:  classifyNetworkError(err),
-			}
+		if err := checkRegistryAPIReachable(registryClient, apiURL); err != nil {
+			return err
 		}
 	}
 
@@ -433,4 +418,32 @@ func getRegistryConfig(provider Provider) (url, localPath string, allowPrivateIP
 	}
 
 	return "", "", false, "default"
+}
+
+// checkRegistryAPIReachable sends a HEAD request to verify apiURL is accessible.
+func checkRegistryAPIReachable(client *http.Client, apiURL string) error {
+	resp, err := client.Head(apiURL)
+	drainAndCloseBody(resp)
+	if err != nil {
+		return &RegistryError{
+			Type: RegistryTypeAPI,
+			URL:  apiURL,
+			Err:  classifyNetworkError(err),
+		}
+	}
+	return nil
+}
+
+// drainAndCloseBody drains and closes resp.Body when present so the underlying
+// HTTP transport can reuse the connection.
+func drainAndCloseBody(resp *http.Response) {
+	if resp == nil || resp.Body == nil {
+		return
+	}
+	// Ignore drain error because the response is being discarded and the body
+	// is still closed immediately afterward; callers handle request errors.
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if err := resp.Body.Close(); err != nil {
+		slog.Debug("failed to close response body", "error", err)
+	}
 }

@@ -16,10 +16,12 @@ import (
 	"github.com/stacklok/toolhive-core/httperr"
 	groupval "github.com/stacklok/toolhive-core/validation/group"
 	apierrors "github.com/stacklok/toolhive/pkg/api/errors"
+	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/groups"
 	"github.com/stacklok/toolhive/pkg/registry"
 	"github.com/stacklok/toolhive/pkg/runner"
+	transporttypes "github.com/stacklok/toolhive/pkg/transport/types"
 	"github.com/stacklok/toolhive/pkg/workloads"
 	wt "github.com/stacklok/toolhive/pkg/workloads/types"
 	"github.com/stacklok/toolhive/pkg/workloads/upgrade"
@@ -237,6 +239,9 @@ func (s *WorkloadRoutes) getWorkload(w http.ResponseWriter, r *http.Request) err
 //	@Success		202		{string}	string	"Accepted"
 //	@Failure		400		{string}	string	"Bad Request"
 //	@Failure		404		{string}	string	"Not Found"
+//	@Produce		text/plain
+//	@Failure		409		{string}	string	"Conflict - workload ownership or runtime mismatch"
+//	@Produce		json
 //	@Router			/api/v1beta/workloads/{name}/stop [post]
 func (s *WorkloadRoutes) stopWorkload(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -267,6 +272,9 @@ func (s *WorkloadRoutes) stopWorkload(w http.ResponseWriter, r *http.Request) er
 //	@Success		202		{string}	string	"Accepted"
 //	@Failure		400		{string}	string	"Bad Request"
 //	@Failure		404		{string}	string	"Not Found"
+//	@Produce		text/plain
+//	@Failure		409		{string}	string	"Conflict - workload ownership or runtime mismatch"
+//	@Produce		json
 //	@Router			/api/v1beta/workloads/{name}/restart [post]
 func (s *WorkloadRoutes) restartWorkload(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -299,6 +307,9 @@ func (s *WorkloadRoutes) restartWorkload(w http.ResponseWriter, r *http.Request)
 //	@Success		202		{string}	string	"Accepted - deletion started"
 //	@Failure		400		{string}	string	"Bad Request"
 //	@Failure		404		{string}	string	"Not Found"
+//	@Produce		text/plain
+//	@Failure		409		{string}	string	"Conflict - workload ownership or runtime mismatch"
+//	@Produce		json
 //	@Router			/api/v1beta/workloads/{name} [delete]
 func (s *WorkloadRoutes) deleteWorkload(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -325,6 +336,9 @@ func (s *WorkloadRoutes) deleteWorkload(w http.ResponseWriter, r *http.Request) 
 //
 //	@Summary		Create a new workload
 //	@Description	Create and start a new workload
+//	@Description	runtime_config is only accepted for protocol-scheme images
+//	@Description	(uvx://, npx://, go://); supplying it with an ordinary image
+//	@Description	reference or a remote url is rejected with 400.
 //	@Tags			workloads
 //	@Accept			json
 //	@Produce		json
@@ -401,6 +415,10 @@ func (s *WorkloadRoutes) createWorkload(w http.ResponseWriter, r *http.Request) 
 //
 //	@Summary		Update workload
 //	@Description	Update an existing workload configuration
+//	@Description	runtime_config on a non-protocol-scheme image is accepted only when it
+//	@Description	exactly matches the workload's persisted config and the image and url
+//	@Description	are unchanged (an inert echo, e.g. from a prior GET); otherwise it is
+//	@Description	rejected with 400.
 //	@Tags			workloads
 //	@Accept			json
 //	@Produce		json
@@ -409,6 +427,9 @@ func (s *WorkloadRoutes) createWorkload(w http.ResponseWriter, r *http.Request) 
 //	@Success		200			{object}	createWorkloadResponse
 //	@Failure		400			{string}	string	"Bad Request"
 //	@Failure		404			{string}	string	"Not Found"
+//	@Produce		text/plain
+//	@Failure		409			{string}	string	"Conflict - workload ownership or runtime mismatch"
+//	@Produce		json
 //	@Router			/api/v1beta/workloads/{name}/edit [post]
 func (s *WorkloadRoutes) updateWorkload(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -465,6 +486,9 @@ func (s *WorkloadRoutes) updateWorkload(w http.ResponseWriter, r *http.Request) 
 //	@Param			request	body		bulkOperationRequest	true	"Bulk stop request (names or group)"
 //	@Success		202		{string}	string	"Accepted"
 //	@Failure		400		{string}	string	"Bad Request"
+//	@Produce		text/plain
+//	@Failure		409		{string}	string	"Conflict - workload ownership or runtime mismatch"
+//	@Produce		json
 //	@Router			/api/v1beta/workloads/stop [post]
 func (s *WorkloadRoutes) stopWorkloadsBulk(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -506,6 +530,9 @@ func (s *WorkloadRoutes) stopWorkloadsBulk(w http.ResponseWriter, r *http.Reques
 //	@Param			request	body		bulkOperationRequest	true	"Bulk restart request (names or group)"
 //	@Success		202		{string}	string	"Accepted"
 //	@Failure		400		{string}	string	"Bad Request"
+//	@Produce		text/plain
+//	@Failure		409		{string}	string	"Conflict - workload ownership or runtime mismatch"
+//	@Produce		json
 //	@Router			/api/v1beta/workloads/restart [post]
 func (s *WorkloadRoutes) restartWorkloadsBulk(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -549,6 +576,9 @@ func (s *WorkloadRoutes) restartWorkloadsBulk(w http.ResponseWriter, r *http.Req
 //	@Param			request	body		bulkOperationRequest	true	"Bulk delete request (names or group)"
 //	@Success		202		{string}	string	"Accepted - deletion started"
 //	@Failure		400		{string}	string	"Bad Request"
+//	@Produce		text/plain
+//	@Failure		409		{string}	string	"Conflict - workload ownership or runtime mismatch"
+//	@Produce		json
 //	@Router			/api/v1beta/workloads/delete [post]
 func (s *WorkloadRoutes) deleteWorkloadsBulk(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -591,6 +621,7 @@ func (s *WorkloadRoutes) deleteWorkloadsBulk(w http.ResponseWriter, r *http.Requ
 // @Success      200   {string}  string  "Logs for the specified workload"
 // @Failure      400   {string}  string  "Invalid workload name"
 // @Failure      404   {string}  string  "Not Found"
+// @Failure      409   {string}  string  "Conflict - workload ownership or runtime mismatch"
 // @Router       /api/v1beta/workloads/{name}/logs [get]
 func (s *WorkloadRoutes) getLogsForWorkload(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -699,10 +730,68 @@ func (*WorkloadRoutes) exportWorkload(w http.ResponseWriter, r *http.Request) er
 		return err // ErrRunConfigNotFound (404) already has status code
 	}
 
-	// Return the configuration as JSON
+	redactedRunConfig, err := redactRunConfigOIDCClientSecrets(runConfig)
+	if err != nil {
+		return fmt.Errorf("failed to redact workload configuration: %w", err)
+	}
+
+	// Return the configuration as JSON.
 	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(runConfig); err != nil {
+	if err := json.NewEncoder(w).Encode(redactedRunConfig); err != nil {
 		return fmt.Errorf("failed to encode workload configuration: %w", err)
 	}
 	return nil
+}
+
+// redactRunConfigOIDCClientSecrets returns a copy suitable for export without
+// OIDC client secrets. It leaves the loaded configuration untouched.
+func redactRunConfigOIDCClientSecrets(runConfig *runner.RunConfig) (*runner.RunConfig, error) {
+	redacted := *runConfig
+	if runConfig.OIDCConfig != nil {
+		oidcConfig := *runConfig.OIDCConfig
+		oidcConfig.ClientSecret = ""
+		redacted.OIDCConfig = &oidcConfig
+	}
+
+	middlewareConfigs, err := redactAuthMiddlewareConfigs(runConfig.MiddlewareConfigs)
+	if err != nil {
+		return nil, err
+	}
+	additionalMiddlewareConfigs, err := redactAuthMiddlewareConfigs(runConfig.AdditionalMiddlewareConfigs)
+	if err != nil {
+		return nil, err
+	}
+	redacted.MiddlewareConfigs = middlewareConfigs
+	redacted.AdditionalMiddlewareConfigs = additionalMiddlewareConfigs
+
+	return &redacted, nil
+}
+
+func redactAuthMiddlewareConfigs(configs []transporttypes.MiddlewareConfig) ([]transporttypes.MiddlewareConfig, error) {
+	redacted := make([]transporttypes.MiddlewareConfig, len(configs))
+	copy(redacted, configs)
+
+	for i := range redacted {
+		if redacted[i].Type != auth.MiddlewareType {
+			continue
+		}
+
+		var params auth.MiddlewareParams
+		if err := json.Unmarshal(configs[i].Parameters, &params); err != nil {
+			return nil, fmt.Errorf("failed to decode auth middleware configuration: %w", err)
+		}
+		if params.OIDCConfig != nil {
+			oidcConfig := *params.OIDCConfig
+			oidcConfig.ClientSecret = ""
+			params.OIDCConfig = &oidcConfig
+		}
+
+		parameters, err := json.Marshal(params)
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode auth middleware configuration: %w", err)
+		}
+		redacted[i].Parameters = parameters
+	}
+
+	return redacted, nil
 }

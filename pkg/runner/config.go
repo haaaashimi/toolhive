@@ -5,6 +5,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth/awssts"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
 	authsecrets "github.com/stacklok/toolhive/pkg/auth/secrets"
+	"github.com/stacklok/toolhive/pkg/auth/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamswap"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authz"
@@ -27,8 +29,9 @@ import (
 	"github.com/stacklok/toolhive/pkg/environment"
 	"github.com/stacklok/toolhive/pkg/ignore"
 	"github.com/stacklok/toolhive/pkg/labels"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/networking"
-	"github.com/stacklok/toolhive/pkg/oauthproto/tokenexchange"
+	"github.com/stacklok/toolhive/pkg/redisconfig"
 	"github.com/stacklok/toolhive/pkg/secrets"
 	"github.com/stacklok/toolhive/pkg/state"
 	"github.com/stacklok/toolhive/pkg/telemetry"
@@ -87,6 +90,12 @@ type RunConfig struct {
 
 	// BaseName is the base name used for the container (without prefixes)
 	BaseName string `json:"base_name,omitempty" yaml:"base_name,omitempty"`
+
+	// ContainerRuntime records the container runtime family that owns this
+	// workload (for example, "docker", "apple", or "kubernetes") so subsequent
+	// lifecycle commands do not misclassify or remove state under a different
+	// runtime when auto-detection order changes.
+	ContainerRuntime string `json:"container_runtime,omitempty" yaml:"container_runtime,omitempty"`
 
 	// Transport is the transport mode (stdio, sse, or streamable-http)
 	Transport types.TransportType `json:"transport" yaml:"transport" enums:"stdio,sse,streamable-http,inspector"`
@@ -196,16 +205,35 @@ type RunConfig struct {
 	// IsolateNetwork indicates whether to isolate the network for the container
 	IsolateNetwork bool `json:"isolate_network,omitempty" yaml:"isolate_network,omitempty"`
 
-	// AllowDockerGateway permits outbound connections to Docker gateway addresses
-	// (host.docker.internal, gateway.docker.internal, 172.17.0.1). These are
-	// blocked by default in the egress proxy even when InsecureAllowAll is set.
-	// Only applicable to Docker deployments with network isolation enabled.
+	// AllowDockerGateway permits outbound connections to Docker or Podman gateway
+	// addresses (all daemon bridge gateways, host.docker.internal,
+	// gateway.docker.internal, and host.containers.internal), and stops refusing
+	// the host's own interface addresses, which the permission profile then
+	// decides about. These are blocked by default in the egress proxy even when
+	// InsecureAllowAll is set.
+	// Only applicable to Docker and Podman deployments with network isolation enabled.
+	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
 	// Gateway access is port-independent: it ignores the permission profile's
 	// allowed ports, so once enabled the gateway is reachable on any port.
+	// It also lets a profile that allows any host, and hosts matched by a
+	// wildcard allow_host entry, reach other containers on the runtime's bridge
+	// networks; loopback, link-local and cloud metadata addresses stay refused.
 	AllowDockerGateway bool `json:"allow_docker_gateway,omitempty" yaml:"allow_docker_gateway,omitempty"`
+
+	// ReadOnlyRootfs mounts the MCP server container's root filesystem as read-only.
+	// /tmp, /var/tmp and /run get a small noexec tmpfs unless a volume targets them.
+	// Opt-in: servers that write anywhere else outside their mounted volumes will fail.
+	// Only applicable to Docker/Podman deployments.
+	ReadOnlyRootfs bool `json:"read_only_rootfs,omitempty" yaml:"read_only_rootfs,omitempty"`
 
 	// TrustProxyHeaders indicates whether to trust X-Forwarded-* headers from reverse proxies
 	TrustProxyHeaders bool `json:"trust_proxy_headers,omitempty" yaml:"trust_proxy_headers,omitempty"`
+
+	// StrictProtocolValidation enables strict MCP-Protocol-Version validation
+	// on the streamable HTTP proxy: a request whose header names an unknown
+	// MCP revision is rejected with HTTP 400. Default false accepts any
+	// version string (an absent header is always accepted in either mode).
+	StrictProtocolValidation bool `json:"strict_protocol_validation,omitempty" yaml:"strict_protocol_validation,omitempty"`
 
 	// Stateless indicates the server only supports POST (no SSE/GET).
 	// When true, the proxy returns 405 for incoming GET requests and uses a
@@ -220,6 +248,18 @@ type RunConfig struct {
 	// String (not time.Duration) keeps the wire format unit-explicit: a
 	// time.Duration field serializes as nanoseconds in JSON.
 	SessionTTL string `json:"session_ttl,omitempty" yaml:"session_ttl,omitempty" example:"2h"`
+
+	// MaxRequestBodySize is the maximum inbound MCP proxy request body size in bytes.
+	// Zero uses the default limit of 8 MiB. Negative values are rejected
+	// when the RunConfig is built or used at runtime.
+	MaxRequestBodySize int64 `json:"max_request_body_size,omitempty" yaml:"max_request_body_size,omitempty"`
+
+	// ProxyReadTimeout bounds reading the entire request (headers + body) on the
+	// proxy HTTP server, expressed as a Go duration string (e.g. "30s", "1m").
+	// Empty uses the proxy default (30s). Negative durations and values that fail
+	// time.ParseDuration are rejected at runtime. Applies to all HTTP transports.
+	// String (not time.Duration) keeps the wire format unit-explicit.
+	ProxyReadTimeout string `json:"proxy_read_timeout,omitempty" yaml:"proxy_read_timeout,omitempty" example:"30s"`
 
 	// ProxyMode is the effective HTTP protocol the proxy uses.
 	// For stdio transports, this is the configured mode (sse or streamable-http).
@@ -246,6 +286,10 @@ type RunConfig struct {
 	// ToolsOverride is a map from an actual tool to its overridden name and/or description
 	ToolsOverride map[string]ToolOverride `json:"tools_override,omitempty" yaml:"tools_override,omitempty"`
 
+	// Instructions sets the instructions clients receive in the server's
+	// initialize and server/discover results.
+	Instructions *instructions.Config `json:"instructions,omitempty" yaml:"instructions,omitempty"`
+
 	// IgnoreConfig contains configuration for ignore processing
 	IgnoreConfig *ignore.Config `json:"ignore_config,omitempty" yaml:"ignore_config,omitempty"`
 
@@ -257,9 +301,9 @@ type RunConfig struct {
 	// external-auth handlers (reached via *[]RunConfigBuilderOption) rather than
 	// derived from typed RunConfig fields. PopulateMiddlewareConfigs splices these
 	// into the chain in the backend-egress group — after auth and before recovery —
-	// instead of discarding them. Upstream carries these configs verbatim and never
-	// inspects their parameters; the middleware type identity (e.g. an enterprise
-	// auth type) is supplied by the caller via types.MiddlewareConfig.Type.
+	// instead of discarding them. The RunConfig carries these configs verbatim and
+	// never inspects their parameters; the middleware type identity (e.g. "obo")
+	// is supplied by the caller via types.MiddlewareConfig.Type.
 	//
 	// Each entry's Type is expected to be a NEW egress middleware type (e.g. OBO),
 	// not one already produced from a typed RunConfig field (auth, authz, audit,
@@ -329,8 +373,18 @@ type SessionRedisConfig struct {
 	// DB is the Redis database number.
 	DB int32 `json:"db,omitempty" yaml:"db,omitempty"`
 
-	// KeyPrefix is an optional prefix applied to all Redis keys used by ToolHive.
+	// KeyPrefix is the Redis key prefix of this workload's MCP session records,
+	// used as-is. Workloads that set the same prefix share sessions. When empty,
+	// the proxy runner uses "thv:proxy:session:{workload:<namespace>:<name>}:",
+	// where namespace is the pod's namespace in Kubernetes and empty elsewhere,
+	// and fails to start if the name is empty or contains ':', '{' or '}', or,
+	// in Kubernetes, the pod namespace cannot be read. The operator always sets
+	// a prefix scoped to the MCPServer or MCPRemoteProxy.
 	KeyPrefix string `json:"key_prefix,omitempty" yaml:"key_prefix,omitempty"`
+
+	// TLS enables TLS for session storage and rate limiting. An empty
+	// configuration verifies the Redis server using system roots.
+	TLS *redisconfig.TLSConfig `json:"tls,omitempty" yaml:"tls,omitempty"`
 }
 
 // NormalizeProxyMode sets ProxyMode to the effective value based on the
@@ -351,7 +405,21 @@ func (c *RunConfig) WriteJSON(w io.Writer) error {
 }
 
 // ReadJSON deserializes the RunConfig from JSON read from the provided reader
+// and performs legacy plaintext credential migration (including persisting the
+// migrated RunConfig back to disk).
 func ReadJSON(r io.Reader) (*RunConfig, error) {
+	return readJSON(r, true)
+}
+
+// ReadJSONForImport deserializes a RunConfig from an incoming --from-config
+// file without side effects (no secret-store writes or SaveState persistence).
+// Callers should invoke (*RunConfig).MigrateCredentials once conflict checks,
+// policy enforcement, and transaction snapshotting have succeeded.
+func ReadJSONForImport(r io.Reader) (*RunConfig, error) {
+	return readJSON(r, false)
+}
+
+func readJSON(r io.Reader, migrateAndPersist bool) (*RunConfig, error) {
 	var config RunConfig
 	if err := state.ReadJSON(r, &config); err != nil {
 		return nil, err
@@ -381,14 +449,21 @@ func ReadJSON(r io.Reader) (*RunConfig, error) {
 		config.SchemaVersion = CurrentSchemaVersion
 	}
 
-	// Migrate plain text OAuth client secrets to CLI format
-	if err := migrateOAuthClientSecret(&config); err != nil {
-		return nil, fmt.Errorf("failed to migrate OAuth client secret: %w", err)
+	if migrateAndPersist {
+		// Migrate plain text OAuth client secrets to CLI format
+		if _, err := migrateOAuthClientSecret(&config, true); err != nil {
+			return nil, fmt.Errorf("failed to migrate OAuth client secret: %w", err)
+		}
+
+		// Migrate plain text bearer tokens to CLI format
+		if _, err := migrateBearerToken(&config, true); err != nil {
+			return nil, fmt.Errorf("failed to migrate bearer token: %w", err)
+		}
 	}
 
-	// Migrate plain text bearer tokens to CLI format
-	if err := migrateBearerToken(&config); err != nil {
-		return nil, fmt.Errorf("failed to migrate bearer token: %w", err)
+	// Repair legacy serialized auth middleware in memory without rewriting the source config.
+	if err := canonicalizeOIDCMiddlewareConfig(&config); err != nil {
+		return nil, fmt.Errorf("invalid OIDC middleware configuration: %w", err)
 	}
 
 	// Normalize proxyMode so pre-existing configs always reflect the effective protocol
@@ -402,8 +477,60 @@ func ReadJSON(r io.Reader) (*RunConfig, error) {
 	return &config, nil
 }
 
+// MigrateCredentials converts legacy plaintext OAuth client secrets and bearer
+// tokens in c to CLI secret references in memory without writing RunConfig
+// state to disk. It returns the list of newly created secret names so callers
+// can delete them if a subsequent import step fails. If the second migration
+// fails after the first created a secret, the first secret is deleted before
+// returning.
+func (c *RunConfig) MigrateCredentials() ([]string, error) {
+	if c == nil {
+		return nil, nil
+	}
+	var created []string
+	oauthSecret, err := migrateOAuthClientSecret(c, false)
+	if err != nil {
+		return nil, fmt.Errorf("failed to migrate OAuth client secret: %w", err)
+	}
+	if oauthSecret != "" {
+		created = append(created, oauthSecret)
+	}
+	bearerSecret, err := migrateBearerToken(c, false)
+	if err != nil {
+		cleanupCreatedSecrets(created)
+		return nil, fmt.Errorf("failed to migrate bearer token: %w", err)
+	}
+	if bearerSecret != "" {
+		created = append(created, bearerSecret)
+	}
+	return created, nil
+}
+
+func cleanupCreatedSecrets(secretNames []string) {
+	if len(secretNames) == 0 {
+		return
+	}
+	secretManager, err := authsecrets.GetSecretsManager()
+	if err != nil || !secretManager.Capabilities().CanDelete {
+		return
+	}
+	for _, name := range secretNames {
+		if delErr := secretManager.DeleteSecret(context.Background(), name); delErr != nil {
+			slog.Warn("failed to clean up partially migrated secret", "secret", name, "error", delErr)
+		}
+	}
+}
+
 // degradeNetworkIsolation drops network isolation from a loaded config when its
 // resolved network mode cannot enforce it, so status/list reflect reality.
+//
+// ReadJSON is reached from read-only paths (thv list, status, export, API GETs)
+// as well as deploy. The "none" case logs at DEBUG since it's merely redundant
+// (already maximally confined) and would otherwise fire on every read of a
+// static, already-known condition. The host/custom case stays at WARN even on
+// read paths: it means the user's --isolate-network request is being silently
+// ignored, which they should keep seeing until they either drop the flag or
+// switch network modes. See #5775.
 func degradeNetworkIsolation(config *RunConfig) {
 	if !config.IsolateNetwork {
 		return
@@ -425,18 +552,18 @@ func degradeNetworkIsolation(config *RunConfig) {
 
 // migrateOAuthClientSecret migrates plain text OAuth client secrets to CLI format
 // This handles the transition from storing plain text secrets to CLI format references
-func migrateOAuthClientSecret(config *RunConfig) error {
+func migrateOAuthClientSecret(config *RunConfig, persist bool) (string, error) {
 	if config.RemoteAuthConfig == nil {
-		return nil // No OAuth config to migrate
+		return "", nil // No OAuth config to migrate
 	}
 
 	if config.RemoteAuthConfig.ClientSecret == "" {
-		return nil
+		return "", nil
 	}
 
 	// Check if the client secret is already in CLI format
 	if _, err := secrets.ParseSecretParameter(config.RemoteAuthConfig.ClientSecret); err == nil {
-		return nil // Already in CLI format, no migration needed
+		return "", nil // Already in CLI format, no migration needed
 	}
 
 	// The client secret is in plain text format - migrate it
@@ -446,36 +573,42 @@ func migrateOAuthClientSecret(config *RunConfig) error {
 		authsecrets.TokenTypeOAuthClientSecret,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to process OAuth client secret: %w", err)
+		return "", fmt.Errorf("failed to process OAuth client secret: %w", err)
 	}
 
 	// Update the RunConfig to use the CLI format reference
 	config.RemoteAuthConfig.ClientSecret = cliFormatSecret
-
-	// Save the migrated RunConfig back to disk so migration only happens once
-	if err := config.SaveState(context.Background()); err != nil {
-		// Log error without potentially sensitive details - only log error type and message
-		slog.Warn("failed to save migrated RunConfig for workload", "name", config.Name, "error", err)
-		// Don't fail the migration - the secret is already stored and the config is updated in memory
+	var createdName string
+	if parsed, parseErr := secrets.ParseSecretParameter(cliFormatSecret); parseErr == nil {
+		createdName = parsed.Name
 	}
 
-	return nil
+	if persist {
+		// Save the migrated RunConfig back to disk so migration only happens once
+		if err := config.SaveState(context.Background()); err != nil {
+			// Log error without potentially sensitive details - only log error type and message
+			slog.Warn("failed to save migrated RunConfig for workload", "name", config.Name, "error", err)
+			// Don't fail the migration - the secret is already stored and the config is updated in memory
+		}
+	}
+
+	return createdName, nil
 }
 
 // migrateBearerToken migrates plain text bearer tokens to CLI format
 // This handles the transition from storing plain text tokens to CLI format references
-func migrateBearerToken(config *RunConfig) error {
+func migrateBearerToken(config *RunConfig, persist bool) (string, error) {
 	if config.RemoteAuthConfig == nil {
-		return nil // No remote auth config to migrate
+		return "", nil // No remote auth config to migrate
 	}
 
 	if config.RemoteAuthConfig.BearerToken == "" {
-		return nil
+		return "", nil
 	}
 
 	// Check if the bearer token is already in CLI format
 	if _, err := secrets.ParseSecretParameter(config.RemoteAuthConfig.BearerToken); err == nil {
-		return nil // Already in CLI format, no migration needed
+		return "", nil // Already in CLI format, no migration needed
 	}
 
 	// The bearer token is in plain text format - migrate it
@@ -485,20 +618,26 @@ func migrateBearerToken(config *RunConfig) error {
 		authsecrets.TokenTypeBearerToken,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to process bearer token: %w", err)
+		return "", fmt.Errorf("failed to process bearer token: %w", err)
 	}
 
 	// Update the RunConfig to use the CLI format reference
 	config.RemoteAuthConfig.BearerToken = cliFormatToken
-
-	// Save the migrated RunConfig back to disk so migration only happens once
-	if err := config.SaveState(context.Background()); err != nil {
-		// Log error without potentially sensitive details - only log error type and message
-		slog.Warn("failed to save migrated RunConfig for workload", "name", config.Name, "error", err)
-		// Don't fail the migration - the secret is already stored and the config is updated in memory
+	var createdName string
+	if parsed, parseErr := secrets.ParseSecretParameter(cliFormatToken); parseErr == nil {
+		createdName = parsed.Name
 	}
 
-	return nil
+	if persist {
+		// Save the migrated RunConfig back to disk so migration only happens once
+		if err := config.SaveState(context.Background()); err != nil {
+			// Log error without potentially sensitive details - only log error type and message
+			slog.Warn("failed to save migrated RunConfig for workload", "name", config.Name, "error", err)
+			// Don't fail the migration - the secret is already stored and the config is updated in memory
+		}
+	}
+
+	return createdName, nil
 }
 
 // NewRunConfig creates a new RunConfig with default values
@@ -653,34 +792,30 @@ func (c *RunConfig) WithSecrets(
 		}
 	}
 
-	// Process RemoteAuthConfig.ClientSecret if it's in CLI format — system-managed secret
+	if c.RemoteAuthConfig != nil {
+		c.RemoteAuthConfig.ClearResolvedSecrets()
+	}
+
+	// Resolve RemoteAuthConfig.ClientSecret while retaining its persistable reference.
 	if c.RemoteAuthConfig != nil && c.RemoteAuthConfig.ClientSecret != "" {
-		// Check if it's in CLI format (contains ",target=")
 		if secretParam, err := secrets.ParseSecretParameter(c.RemoteAuthConfig.ClientSecret); err == nil {
-			// It's in CLI format, resolve the actual secret value
 			actualSecret, err := systemProvider.GetSecret(ctx, secretParam.Name)
 			if err != nil {
 				return c, fmt.Errorf("failed to resolve OAuth client secret '%s': %w", secretParam.Name, err)
 			}
-			// Replace the CLI format string with the actual secret value
-			c.RemoteAuthConfig.ClientSecret = actualSecret
+			c.RemoteAuthConfig.SetResolvedClientSecret(actualSecret)
 		}
-		// If it's not in CLI format (plain text), leave it as is
 	}
 
-	// Process RemoteAuthConfig.BearerToken if it's in CLI format — system-managed secret
+	// Resolve RemoteAuthConfig.BearerToken while retaining its persistable reference.
 	if c.RemoteAuthConfig != nil && c.RemoteAuthConfig.BearerToken != "" {
-		// Check if it's in CLI format (contains ",target=")
 		if secretParam, err := secrets.ParseSecretParameter(c.RemoteAuthConfig.BearerToken); err == nil {
-			// It's in CLI format, resolve the actual token value
 			actualToken, err := systemProvider.GetSecret(ctx, secretParam.Name)
 			if err != nil {
 				return c, fmt.Errorf("failed to resolve bearer token '%s': %w", secretParam.Name, err)
 			}
-			// Replace the CLI format string with the actual token value
-			c.RemoteAuthConfig.BearerToken = actualToken
+			c.RemoteAuthConfig.SetResolvedBearerToken(actualToken)
 		}
-		// If it's not in CLI format (plain text), leave it as is
 	}
 
 	// Process HeaderForward.AddHeadersFromSecret — user-managed secrets
@@ -797,8 +932,24 @@ func (c *RunConfig) GetBaseName() string {
 	return c.BaseName
 }
 
+// MarshalStateJSON normalizes persisted runtime metadata and serializes the
+// run configuration to the exact JSON bytes written by SaveState.
+func (c *RunConfig) MarshalStateJSON() ([]byte, error) {
+	if c.RemoteURL == "" && c.ContainerRuntime == "" && c.Deployer != nil {
+		c.ContainerRuntime = rt.Family(c.Deployer)
+	}
+	var buf bytes.Buffer
+	if err := c.WriteJSON(&buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 // SaveState saves the run configuration to the state store
 func (c *RunConfig) SaveState(ctx context.Context) error {
+	if c.RemoteURL == "" && c.ContainerRuntime == "" && c.Deployer != nil {
+		c.ContainerRuntime = rt.Family(c.Deployer)
+	}
 	return state.SaveRunConfig(ctx, c)
 }
 

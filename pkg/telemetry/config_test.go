@@ -14,6 +14,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 // TestTelemetryProviderValidation tests the five main telemetry configuration scenarios
@@ -177,22 +180,6 @@ func isConnectionError(err error) bool {
 	return strings.Contains(errorStr, "connection refused") ||
 		strings.Contains(errorStr, "dial tcp") ||
 		strings.Contains(errorStr, "no such host")
-}
-
-// TestDefaultConfig tests the default configuration
-func TestDefaultConfig(t *testing.T) {
-	t.Parallel()
-
-	config := DefaultConfig()
-
-	assert.Empty(t, config.ServiceName, "ServiceName should be empty by default (resolved at runtime from workload name)")
-	assert.Empty(t, config.ServiceVersion, "ServiceVersion should be empty by default (resolved at runtime in NewProvider)")
-	assert.Equal(t, "0.05", config.SamplingRate)
-	assert.NotNil(t, config.Headers)
-	assert.Empty(t, config.Headers)
-	assert.False(t, config.Insecure)
-	assert.False(t, config.EnablePrometheusMetricsPath)
-	assert.Empty(t, config.Endpoint)
 }
 
 // TestResolveServiceName tests service name resolution from workload name
@@ -368,4 +355,55 @@ func TestConfigString_HeaderRedaction(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestConfigString_EnvironmentVariablesRedaction verifies that String() does not
+// print EnvironmentVariables entries, which may carry credentials.
+func TestConfigString_EnvironmentVariablesRedaction(t *testing.T) {
+	t.Parallel()
+
+	config := Config{
+		Endpoint:             "localhost:4318",
+		EnvironmentVariables: []string{"OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic dG9rZW46cHc=", "HOME"},
+	}
+
+	output := config.String()
+	assert.NotContains(t, output, "dG9rZW46cHc=")
+	assert.NotContains(t, output, "OTEL_EXPORTER_OTLP_HEADERS")
+	assert.NotContains(t, output, "HOME")
+}
+
+// TestNewProviderFromOTel verifies the wrapper reuses the caller's providers,
+// leaves the process-wide providers alone, exposes no scrape handler, and does
+// not own the providers' lifecycle.
+func TestNewProviderFromOTel(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	tp := sdktrace.NewTracerProvider()
+	mp := sdkmetric.NewMeterProvider()
+
+	provider := NewProviderFromOTel(Config{}, tp, mp)
+
+	assert.Equal(t, tp, provider.TracerProvider())
+	assert.Equal(t, mp, provider.MeterProvider())
+	assert.NotEqual(t, mp, otel.GetMeterProvider(), "must not install the meter provider as the global")
+	assert.Nil(t, provider.PrometheusHandler(), "wrapper must not start a second metrics listener")
+	require.NoError(t, provider.Shutdown(ctx))
+	// A delegated Shutdown would make this first real shutdown return an error.
+	require.NoError(t, mp.Shutdown(ctx), "provider.Shutdown must leave the meter provider running")
+	require.NoError(t, tp.Shutdown(ctx), "provider.Shutdown must leave the tracer provider running")
+	assert.NotNil(t, provider.Middleware("github", "stdio"))
+}
+
+func TestNewProviderFromOTel_NilProviders(t *testing.T) {
+	t.Parallel()
+
+	const msg = "telemetry: NewProviderFromOTel requires non-nil tracer and meter providers"
+	assert.PanicsWithValue(t, msg, func() {
+		NewProviderFromOTel(Config{}, nil, sdkmetric.NewMeterProvider())
+	})
+	assert.PanicsWithValue(t, msg, func() {
+		NewProviderFromOTel(Config{}, sdktrace.NewTracerProvider(), nil)
+	})
 }

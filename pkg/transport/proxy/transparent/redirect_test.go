@@ -98,7 +98,7 @@ func TestRedirectFollowing(t *testing.T) {
 
 			targetURL, err := url.Parse(server.URL)
 			require.NoError(t, err)
-			proxy := createBasicProxy(p, targetURL)
+			proxy := createBasicProxy(t, p, targetURL)
 
 			var reqBody io.Reader
 			if tt.body != "" {
@@ -138,10 +138,10 @@ func TestRedirectLoopStopsAtMax(t *testing.T) {
 
 	targetURL, err := url.Parse(looper.URL)
 	require.NoError(t, err)
-	proxy := createBasicProxy(p, targetURL)
+	proxy := createBasicProxy(t, p, targetURL)
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, looper.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1}`))
+	req := httptest.NewRequest(http.MethodPost, looper.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
 	req.Header.Set("Content-Type", "application/json")
 	proxy.ServeHTTP(rec, req)
 
@@ -178,7 +178,7 @@ func TestRedirectChainMultipleHops(t *testing.T) {
 
 	targetURL, err := url.Parse(server.URL)
 	require.NoError(t, err)
-	proxy := createBasicProxy(p, targetURL)
+	proxy := createBasicProxy(t, p, targetURL)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, server.URL+"/hop-a",
@@ -203,10 +203,10 @@ func TestRedirectMissingLocationHeader(t *testing.T) {
 
 	targetURL, err := url.Parse(noLocation.URL)
 	require.NoError(t, err)
-	proxy := createBasicProxy(p, targetURL)
+	proxy := createBasicProxy(t, p, targetURL)
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, noLocation.URL+"/mcp", strings.NewReader(`{}`))
+	req := httptest.NewRequest(http.MethodPost, noLocation.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
 	req.Header.Set("Content-Type", "application/json")
 	proxy.ServeHTTP(rec, req)
 
@@ -240,10 +240,10 @@ func TestRedirectRelativeLocation(t *testing.T) {
 	targetURL, err := url.Parse(server.URL)
 	require.NoError(t, err)
 
-	proxy := createBasicProxy(p, targetURL)
+	proxy := createBasicProxy(t, p, targetURL)
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, server.URL+"/old", strings.NewReader(`{}`))
+	req := httptest.NewRequest(http.MethodPost, server.URL+"/old", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
 	req.Header.Set("Content-Type", "application/json")
 	proxy.ServeHTTP(rec, req)
 
@@ -273,10 +273,10 @@ func TestRedirectCrossHostBlocked(t *testing.T) {
 
 	targetURL, err := url.Parse(origin.URL)
 	require.NoError(t, err)
-	proxy := createBasicProxy(p, targetURL)
+	proxy := createBasicProxy(t, p, targetURL)
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, origin.URL+"/mcp", strings.NewReader(`{}`))
+	req := httptest.NewRequest(http.MethodPost, origin.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
 	req.Header.Set("Content-Type", "application/json")
 	proxy.ServeHTTP(rec, req)
 
@@ -301,7 +301,7 @@ func TestNonRedirectPassesThrough(t *testing.T) {
 
 	targetURL, err := url.Parse(backend.URL)
 	require.NoError(t, err)
-	proxy := createBasicProxy(p, targetURL)
+	proxy := createBasicProxy(t, p, targetURL)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, backend.URL+"/mcp",

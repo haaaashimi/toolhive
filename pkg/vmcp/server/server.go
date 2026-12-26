@@ -16,26 +16,28 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive-core/mcpcompat/server"
-	tcredis "github.com/stacklok/toolhive-core/redis"
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 	asrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
 	"github.com/stacklok/toolhive/pkg/authz"
 	"github.com/stacklok/toolhive/pkg/bodylimit"
+	"github.com/stacklok/toolhive/pkg/diagnostics"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
-	baseratelimit "github.com/stacklok/toolhive/pkg/ratelimit"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
+	baseratelimit "github.com/stacklok/toolhive/pkg/ratelimit/contract"
 	"github.com/stacklok/toolhive/pkg/recovery"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	transportmiddleware "github.com/stacklok/toolhive/pkg/transport/middleware"
 	transportsession "github.com/stacklok/toolhive/pkg/transport/session"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/aggregator"
+	"github.com/stacklok/toolhive/pkg/vmcp/callbinding"
 	"github.com/stacklok/toolhive/pkg/vmcp/codemode"
 	"github.com/stacklok/toolhive/pkg/vmcp/composer"
 	vmcpconfig "github.com/stacklok/toolhive/pkg/vmcp/config"
@@ -45,9 +47,9 @@ import (
 	"github.com/stacklok/toolhive/pkg/vmcp/optimizer"
 	vmcpratelimit "github.com/stacklok/toolhive/pkg/vmcp/ratelimit"
 	"github.com/stacklok/toolhive/pkg/vmcp/router"
+	"github.com/stacklok/toolhive/pkg/vmcp/server/internal/redisbackend"
 	"github.com/stacklok/toolhive/pkg/vmcp/server/sessionmanager"
 	vmcpsession "github.com/stacklok/toolhive/pkg/vmcp/session"
-	vmcpstatus "github.com/stacklok/toolhive/pkg/vmcp/status"
 )
 
 const (
@@ -59,8 +61,9 @@ const (
 
 	// defaultWriteTimeout is the server-level write deadline set on http.Server.WriteTimeout.
 	// It protects all routes (health, metrics, well-known, etc.) from slow-write clients.
-	// For qualifying SSE (GET) connections, transportmiddleware.WriteTimeout clears this
-	// per-request via http.ResponseController.SetWriteDeadline(time.Time{}) (golang/go#16100).
+	// For MCP POST requests, transportmiddleware.WriteTimeout clears this during
+	// handler computation and re-arms it when a non-streaming response starts.
+	// Qualifying SSE connections remain unbounded (golang/go#16100).
 	defaultWriteTimeout = 30 * time.Second
 
 	// defaultIdleTimeout is the maximum amount of time to wait for the next request when keep-alive's are enabled.
@@ -69,7 +72,7 @@ const (
 	// defaultMaxHeaderBytes is the maximum size of request headers in bytes (1 MB).
 	defaultMaxHeaderBytes = 1 << 20
 
-	// defaultShutdownTimeout is the maximum time to wait for graceful shutdown.
+	// defaultShutdownTimeout bounds HTTP draining, not the subsequent resource cleanup.
 	defaultShutdownTimeout = 10 * time.Second
 
 	// defaultHeartbeatInterval sends SSE heartbeat pings on GET connections.
@@ -87,13 +90,21 @@ const (
 	defaultHost          = "127.0.0.1"
 	defaultEndpointPath  = "/mcp"
 
-	// capabilityCacheTTL bounds how long the per-identity aggregated capability view is
+	// defaultCapabilityCacheTTL bounds how long the per-identity aggregated capability view is
 	// reused before re-sweeping backends. The core re-aggregates on every call (it holds no
 	// per-session cache), so without this the Serve path does a full backend tools/list sweep
 	// per tool call; a short TTL collapses bursts of calls into ~one sweep while keeping
 	// staleness tighter than the legacy once-per-session refresh.
-	capabilityCacheTTL = 30 * time.Second
+	defaultCapabilityCacheTTL = 30 * time.Second
 )
+
+// cacheTTL returns the capability cache TTL: the default unless a test overrode it.
+func (c *Config) cacheTTL() time.Duration {
+	if c.capabilityCacheTTL != 0 {
+		return c.capabilityCacheTTL
+	}
+	return defaultCapabilityCacheTTL
+}
 
 // heartbeatInterval returns the configured heartbeat interval, or the default
 // when the configured value is zero or negative (unset or invalid).
@@ -117,6 +128,15 @@ type Watcher interface {
 
 // Config holds the Virtual MCP Server configuration.
 type Config struct {
+	// capabilityCacheTTL overrides defaultCapabilityCacheTTL when non-zero; a negative value
+	// disables the cache. Only export_test.go sets it.
+	capabilityCacheTTL time.Duration
+
+	// ScopeAuthorization is passed to the core and used for discovery metadata.
+	ScopeAuthorization *vmcp.ScopeAuthorizationConfig
+	// ScopeChallenge configures refusal encoding; New wires policy and transport together.
+	ScopeChallenge *ScopeChallengeConfig
+
 	// Name is the server name exposed in MCP protocol
 	Name string
 
@@ -169,9 +189,14 @@ type Config struct {
 	// PassthroughHeaders is an allowlist of incoming client header names that the
 	// vMCP forwards, unchanged, to every backend it calls. They are captured
 	// per-request at the incoming edge (headerforward.CaptureMiddleware) and merged
-	// into the per-session backend client's header-forward config. Empty disables
-	// capture (no middleware is installed).
+	// into the header-forward config of each backend call the request triggers.
+	// Empty disables capture (no middleware is installed).
 	PassthroughHeaders []string
+
+	// Instructions sets the instructions of the initialize and server/discover
+	// results the MCP endpoint returns (see mcp.NewInstructionsMiddleware). If
+	// nil, they are returned as the SDK and the core produce them.
+	Instructions *instructions.Config
 
 	// RateLimiter is the optional core-layer limiter applied at CallTool.
 	// It runs below the session optimizer, so tool names are already resolved
@@ -183,14 +208,65 @@ type Config struct {
 	// alongside the protected resource metadata endpoint.
 	AuthServer *asrunner.EmbeddedAuthServer
 
+	// ConnectAnswerer converts the "requires upstream authorization" error of a
+	// tools/call into a URL elicitation answer. It is an embedder option with no
+	// YAML or CRD field. Nil keeps the plain isError result unless AuthServer is
+	// set: then New installs a default that answers with the embedded auth
+	// server's fixed connect link, for tokens that server issued. An embedder
+	// that builds the core with core.New and serves it with Serve gets no
+	// default. To keep the plain isError when AuthServer is set, set a
+	// ConnectAnswerer that returns nil, nil.
+	ConnectAnswerer vmcp.ConnectAnswerer
+
 	// TelemetryProvider is the optional telemetry provider.
 	// If nil, no telemetry is recorded.
 	TelemetryProvider *telemetry.Provider
+
+	// UsageMetricsMiddleware is the optional anonymous usage metrics middleware.
+	// It is applied inside the MCP parsing middleware, which it depends on. If
+	// nil, no usage is reported. ToolHive's own entry points set it
+	// (pkg/vmcp/cli); embedders should leave it nil (see docs/arch/vmcp-library.md).
+	UsageMetricsMiddleware func(http.Handler) http.Handler
 
 	// AuditConfig is the optional audit configuration.
 	// If nil, no audit logging is performed.
 	// Component should be set to "vmcp-server" to distinguish vMCP audit logs.
 	AuditConfig *audit.Config
+
+	// AuditSubjectEnricher optionally adds embedder-supplied subjects to every
+	// audit event, both the per-request MCP events and the composite-tool
+	// workflow events. It is set from Go only and has no effect when
+	// AuditConfig is nil. See audit.SubjectEnricher.
+	AuditSubjectEnricher audit.SubjectEnricher
+
+	// AuditLogger optionally receives the events of both auditors, the
+	// per-request MCP events and the composite-tool workflow events, instead
+	// of the auditors' own stdout or log file logger. It lets an embedder route
+	// them through its own audit handler. It is set from Go only, has no effect
+	// when AuditConfig is nil, and is rejected together with
+	// AuditConfig.LogFile. The OBO token-exchange events of the OBO auth
+	// strategy are written by the strategy's own logger and do not reach it;
+	// route them with factory.WithAudit or strategies.WithOBOAudit. See
+	// audit.WithLogger.
+	AuditLogger *slog.Logger
+
+	// AuditActorResolver optionally puts both auditors, the per-request MCP
+	// auditor and the composite-tool workflow auditor, in builder mode: each
+	// event is built for the toolhive-core audit Actor the resolver maps the
+	// caller's identity to. The audit middleware wraps the auth middleware, so
+	// an Actor the auth middleware stores in its own context never reaches the
+	// auditor; the resolver, called with the identity attached, is how the
+	// Actor reaches it. It is set from Go only and has no effect when
+	// AuditConfig is nil. See audit.WithActorResolver.
+	AuditActorResolver coreaudit.ActorResolver
+
+	// AuditRefusalLimiter optionally bounds the refusals the per-request MCP
+	// auditor writes in builder mode. The embedder builds one limiter per
+	// process, on the same logger as AuditLogger, shares it across every
+	// server, and closes it on shutdown; Stop does not close it. It is set from
+	// Go only, has no effect when AuditConfig is nil, and needs
+	// AuditActorResolver. See audit.WithRefusalLimiter.
+	AuditRefusalLimiter *coreaudit.RefusalLimiter
 
 	// HealthMonitorConfig is the optional health monitoring configuration.
 	// If nil, health monitoring is disabled.
@@ -224,17 +300,19 @@ type Config struct {
 	// optimizer indexes and routes to it like any other tool. A nil value (the default)
 	// leaves the core undecorated and execute_tool_script absent from tools/list.
 	//
-	// Unlike the optimizer (which is mutually exclusive with Authz, see the guard in New),
-	// code mode may be combined with Authz: a script's inner tool calls are re-authorized
+	// Code mode may be combined with Authz: a script's inner tool calls are re-authorized
 	// by real name through the core admission seam, so Cedar remains the gate on everything
 	// a script can do. See the codemode.decorator doc for the full rationale.
+	//
+	// When TelemetryProvider is set, New attaches code mode OTel metrics and
+	// spans on a copy: the value passed in is not changed.
 	CodeModeConfig *codemode.Config
 
 	// StatusReporter enables vMCP runtime to report operational status.
 	// In Kubernetes mode: Updates VirtualMCPServer.Status (requires RBAC)
 	// In CLI mode: NoOpReporter (no persistent status)
 	// If nil, status reporting is disabled.
-	StatusReporter vmcpstatus.Reporter
+	StatusReporter vmcp.StatusReporter
 
 	// SessionFactory creates MultiSessions for session management.
 	// Required; must not be nil.
@@ -262,6 +340,20 @@ type Config struct {
 	// from the HTTP middleware. When non-nil, Name must be non-empty (the Cedar resource
 	// entity name).
 	Authz *authz.Config
+
+	// CallBinding is the enforcement of access tokens bound to one MCP call.
+	// The vMCP always enforces a token that carries an authorization_details
+	// entry of type https://toolhive.dev/mcp_tool_call: with a tool-call entry
+	// it may start only the one tools/call the entry names, once; with a
+	// list-call entry, only the one list call the entry names, answered with
+	// only that backend's items. The Binding, built by callbinding.New from a
+	// callbinding.Config, adds the clients whose tokens must carry one, the
+	// maximum call duration, the single-use record, and the parameters of the
+	// 401 challenge. Give the same Binding to the incoming auth factory
+	// (factory.WithCallBinding), so the token validator accepts the messages
+	// of a call that outlives its token. Nil is the zero Config's Binding: no
+	// client listed, the record in memory, on this replica only.
+	CallBinding *callbinding.Binding
 }
 
 // Server is the Virtual MCP Server that aggregates multiple backends.
@@ -284,6 +376,14 @@ type Server struct {
 	// callers, which have no way to configure authorization and run allow-all cores.
 	authzGateEnabled bool
 
+	// callBinding enforces call-bound access tokens (call_binding.go). Serve
+	// always sets it.
+	callBinding *callBinding
+
+	// openRequests tracks the Legacy requests running on each session, so the
+	// owner's DELETE can cancel them (open_requests.go).
+	openRequests openRequests
+
 	// optimizerFactory builds a per-session optimizer over the core's advertised
 	// tools. Set only when the optimizer is enabled (nil otherwise). When non-nil,
 	// session registration advertises find_tool/
@@ -297,6 +397,11 @@ type Server struct {
 
 	// HTTP server for Streamable HTTP transport
 	httpServer *http.Server
+
+	// diagnosticsServer serves the Prometheus /metrics endpoint on its own
+	// listener, keeping it off the port that serves MCP traffic. Nil unless the
+	// telemetry provider exposes a Prometheus handler.
+	diagnosticsServer *diagnostics.Server
 
 	// Network listener (tracks actual bound port when using port 0)
 	listener   net.Listener
@@ -330,21 +435,51 @@ type Server struct {
 
 	// statusReporter enables vMCP to report operational status to control plane.
 	// Nil if status reporting is disabled.
-	statusReporter vmcpstatus.Reporter
+	statusReporter vmcp.StatusReporter
+
+	// versionPollInterval overrides how often the registry version is polled.
+	// Zero means the package default. Set per-Server so a test can shorten it
+	// without mutating shared state a parallel test also reads.
+	versionPollInterval time.Duration
 
 	// shutdownFuncs contains cleanup functions to run during Stop().
 	// Populated during Start() initialization before blocking; no mutex needed
 	// since Stop() is only called after Start()'s select returns.
 	shutdownFuncs []func(context.Context) error
+
+	// resyncBaseCtx is the server-lifetime parent context for asynchronous
+	// tools/resources/prompts list_changed resync work (#5748, #5969). It is
+	// cancelled by a shutdownFunc on Stop, so an in-flight backend
+	// re-aggregation triggered by a late notification cannot outlive the
+	// server. Set by Serve; nil for direct-Serve callers that never register a
+	// list_changed sink.
+	resyncBaseCtx context.Context
+
+	// healthResync tracks each live session's tools resync worker so a backend
+	// health change can fan out to every session (#5786). The zero value is
+	// usable; see serve_health_resync.go for registration/pruning lifecycle.
+	healthResync healthResyncRegistry
 }
 
 // buildSessionDataStorage constructs the DataStorage backend from cfg.
 // When cfg.SessionStorage is nil or provider is "memory" (or empty), local in-process
 // storage is used. When provider is "redis", a Redis-backed store is created
-// using the address, DB, and key prefix from cfg.SessionStorage; the password
-// is read from the THV_SESSION_REDIS_PASSWORD environment variable.
+// using the address, DB, TLS settings, and key prefix from cfg.SessionStorage; the password
+// is read from the THV_SESSION_REDIS_PASSWORD environment variable. A connection
+// without verified TLS is tolerated but logged at WARN by the store constructor.
 // Any other provider value is a misconfiguration and returns an error.
+//
+// Presence of THV_SESSION_REDIS_PASSWORD, not just its value, carries intent:
+// the operator injects it only when sessionStorage.passwordRef (or a global
+// default secret) is set. So an unset variable is an intended no-auth connection
+// (tolerated, with one startup WARN naming the store), whereas a variable that is
+// set but resolves to empty is a misconfiguration — a mis-keyed or emptied secret
+// — and is rejected rather than silently downgraded, mirroring the embedded auth
+// server's convertRedisACLConfig. An authenticated connection logs at INFO.
 func buildSessionDataStorage(ctx context.Context, cfg *Config) (transportsession.DataStorage, error) {
+	if cfg.SessionStorage != nil && cfg.SessionStorage.TLS != nil && cfg.SessionStorage.Provider != "redis" {
+		return nil, fmt.Errorf("session storage TLS requires provider redis")
+	}
 	// Default to in-process storage when session storage is not configured,
 	// or when the provider is explicitly "memory" or left empty.
 	if cfg.SessionStorage == nil ||
@@ -356,21 +491,11 @@ func buildSessionDataStorage(ctx context.Context, cfg *Config) (transportsession
 		return nil, fmt.Errorf("unsupported session storage provider %q (supported: \"memory\", \"redis\")",
 			cfg.SessionStorage.Provider)
 	}
-	keyPrefix := cfg.SessionStorage.KeyPrefix
-	if keyPrefix == "" {
-		keyPrefix = "thv:vmcp:session:"
+	backend, err := redisbackend.Get()
+	if err != nil {
+		return nil, err
 	}
-	redisCfg := tcredis.Config{
-		Addr:     cfg.SessionStorage.Address,
-		Password: os.Getenv(vmcpconfig.RedisPasswordEnvVar),
-		DB:       int(cfg.SessionStorage.DB),
-	}
-	slog.Info("using Redis session storage",
-		"address", cfg.SessionStorage.Address,
-		"db", cfg.SessionStorage.DB,
-		"key_prefix", keyPrefix,
-	)
-	return transportsession.NewRedisSessionDataStorage(ctx, redisCfg, keyPrefix, cfg.SessionTTL)
+	return backend.DataStorage(ctx, cfg.SessionStorage, cfg.SessionTTL)
 }
 
 // New creates a Virtual MCP Server by composing the domain core (core.New) with the
@@ -423,16 +548,6 @@ func New(
 			vmcp.ErrInvalidConfig)
 	}
 
-	// The core admission seam has no representation for the optimizer's meta-tools
-	// (find_tool/call_tool), so combining Authz with the optimizer would let those calls
-	// bypass Cedar evaluation entirely. Fail fast per the admission seam contract (see the
-	// core.Admission doc); the optimizer keeps its own HTTP-path authz until a focused PR.
-	if cfg.Authz != nil && cfg.OptimizerConfig != nil {
-		return nil, fmt.Errorf("%w: Config.Authz and Config.OptimizerConfig are mutually "+
-			"exclusive; the optimizer meta-tools (find_tool, call_tool) are not represented "+
-			"in the core admission seam", vmcp.ErrInvalidConfig)
-	}
-
 	// Cedar resource entities are scoped to MCP::"<Name>" (see Config.Authz), so an empty
 	// Name with Authz set would key policies on MCP::"" and silently fail to match. core.New
 	// also rejects this (its admission seam), but fail at the construction root too for a
@@ -450,9 +565,24 @@ func New(
 
 	// Wrap the aggregator in a per-identity caching decorator: the core re-derives the
 	// advertised view on every call, so without this the Serve path re-sweeps every backend's
-	// tools/list per tool call. The cache is keyed on identity + forwarded credentials, so it
-	// never serves one caller's capability view to another.
-	cachedAgg := aggregator.NewCachingAggregator(cfg.Aggregator, capabilityCacheTTL)
+	// tools/list per tool call. The cache is keyed on the session binding, platform user ID,
+	// forwarded headers and backend IDs, so it does not serve one caller's view to a caller with
+	// a different issuer, subject or delegated client. It does not key on the caller's tokens.
+	cachedAgg := aggregator.NewCachingAggregator(withScopeToolDiagnostics(cfg.Aggregator, cfg.ScopeAuthorization), cfg.cacheTTL())
+
+	if err := cfg.validateScopeExecution(); err != nil {
+		return nil, err
+	}
+
+	// Code mode telemetry is built before the core, so a failure here has
+	// nothing to release.
+	codeModeCfg, err := withCodeModeTelemetry(cfg.CodeModeConfig, cfg.TelemetryProvider)
+	if err != nil {
+		return nil, err
+	}
+	if err := registerCodeModeEnabledGauge(cfg.TelemetryProvider, cfg.Name, codeModeCfg != nil); err != nil {
+		return nil, err
+	}
 
 	coreVMCP, err := core.New(deriveCoreConfig(
 		cfg, cachedAgg, rt, backendClient, backendRegistry, workflowDefs,
@@ -470,21 +600,10 @@ func New(
 	// ListTools now advertises execute_tool_script alongside the backend tools, so the
 	// Serve-layer optimizer (if enabled) indexes it like any other tool, and the script's
 	// inner calls route back through core.CallTool for admission. The decorator delegates
-	// Close to the inner core, so the closeCoreOnErr guard below still releases it.
-	if cfg.CodeModeConfig != nil {
-		coreVMCP = codemode.NewDecorator(coreVMCP, cfg.CodeModeConfig)
+	// Close to the inner core, so New can release it if Serve fails and srv.Stop owns it on success.
+	if codeModeCfg != nil {
+		coreVMCP = codemode.NewDecorator(coreVMCP, codeModeCfg)
 	}
-
-	// core.New started the workflow state store's cleanup goroutine and the backend health
-	// monitor (both owned by the core now). If Serve fails after this point, close the core so
-	// neither leaks (mirrors Serve's closeStorageOnErr guard); on success the core's lifecycle
-	// is owned by srv.Stop, so the guard is disarmed before returning.
-	closeCoreOnErr := true
-	defer func() {
-		if closeCoreOnErr {
-			_ = coreVMCP.Close()
-		}
-	}()
 
 	// On the New/Serve path the core is the single aggregator and the source of the
 	// advertised set; the session factory only opens per-session backend connections and
@@ -498,11 +617,27 @@ func New(
 		OptimizerFactory:  cfg.OptimizerFactory,
 		TelemetryProvider: cfg.TelemetryProvider,
 		AdvertiseFromCore: true,
+		// Gate new-session backend connects on health status (#5861). Without this a
+		// backend the monitor already knows is bad is still re-attempted by every new
+		// session, and session creation blocks on it — so one bad backend sets the
+		// floor for the whole tenant's initialize latency. BackendHealth() returns a
+		// true nil interface when monitoring is disabled, which the session manager
+		// reads as "attempt every backend" (the prior behaviour).
+		//
+		// A skipped backend's tools stay advertised and callable, but only because
+		// AdvertiseFromCore is set just above: tools/call then routes through
+		// core.CallTool over the core's aggregated view rather than the session's own
+		// routing table, which is built solely from backends that connected. The
+		// session does lose list_changed propagation for a skipped backend, partly
+		// offset by InvalidateCapabilityCache being global (serve_list_changed.go) —
+		// so any other backend's notification opportunistically sweeps in its changes.
+		BackendHealth: coreVMCP.BackendHealth(),
 	}
 
+	// On success srv.Stop owns the core; on failure New must release it.
 	srv, err := Serve(ctx, coreVMCP, deriveServerConfig(resolved, backendRegistry, sessMgrCfg))
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, coreVMCP.Close())
 	}
 
 	// Enable the pre-dispatch authorization gate when Cedar policies are configured.
@@ -512,28 +647,67 @@ func New(
 
 	// Bind the elicitation adapter to the SDK server Serve built so composite-workflow
 	// elicitation reaches the same mcp-go server that serves client traffic.
-	elicitation.bind(NewSDKElicitationAdapter(srv.MCPServer()))
+	elicitAdapter := NewSDKElicitationAdapter(srv.MCPServer())
+	elicitation.bind(elicitAdapter)
 
-	closeCoreOnErr = false // Serve succeeded; srv.Stop now owns the core's lifecycle.
+	// Bind the server->client forwarders onto the concrete backend client so a
+	// backend's mid-call elicitation, sampling, and progress/logging traffic is
+	// relayed to the downstream client on the same session. This mirrors the
+	// elicitation late-binding above (the SDK adapters wrap the mcp-go server Serve
+	// just built, so they cannot exist before this point); a backend client that
+	// does not implement the binder simply does not forward server->client traffic.
+	if binder, ok := backendClient.(vmcp.ClientForwarderBinder); ok {
+		binder.BindForwarders(
+			elicitAdapter,
+			NewSDKSamplingAdapter(srv.MCPServer()),
+			NewSDKNotifierAdapter(srv.MCPServer()),
+		)
+	}
+
 	return srv, nil
 }
 
 // Handler builds and returns the MCP HTTP handler without starting a listener.
 // This enables embedding the vmcp server inside another HTTP server or framework.
+// Embedders must stop accepting requests and fully drain their hosting HTTP server
+// before calling Stop; Stop cannot drain an externally hosted handler.
+// If the hosting server's drain is incomplete, retry it with a fresh context before Stop.
 //
 // The returned handler includes all routes (health, metrics, well-known, MCP)
-// and the full middleware chain (recovery, body limit, header validation, auth,
-// rate limit, audit, MCP parsing, telemetry).
+// and the full HTTP middleware chain (see the chain comment in the body for
+// the order, including session ownership). Rate limiting decorates the core VMCP
+// and runs inside the MCP SDK handler.
+//
+// DNS-rebinding protection: on a loopback connection, the MCP route answers
+// 403 when the Host header is not a loopback name, so a proxy or embedder that
+// reaches it over loopback must send a loopback Host. The guard reads
+// http.LocalAddrContextKey; when it is absent (the handler is not served by
+// net/http) the request is passed through, so such embedders need their own Host
+// check. See loopbackHostGuard for details.
 //
 // Each call builds a fresh handler. The method is safe to call multiple times.
 // All returned handlers share the same underlying MCPServer and SessionManager,
 // so callers should not serve concurrent traffic through multiple handlers.
 func (s *Server) Handler(_ context.Context) (http.Handler, error) {
-	// Create Streamable HTTP server with ToolHive session management.
+	// Create Streamable HTTP server with ToolHive session management. The
+	// session-id manager is wrapped so an SDK-initiated termination (HTTP
+	// DELETE) eagerly deregisters the session's health-resync worker (#5786);
+	// see pruneOnTerminateSessionIDManager.
 	streamableOpts := []server.StreamableHTTPOption{
 		server.WithEndpointPath(s.config.EndpointPath),
-		server.WithSessionIdManager(s.vmcpSessionMgr),
+		server.WithSessionIdManager(&pruneOnTerminateSessionIDManager{
+			SessionIdManager: s.vmcpSessionMgr,
+			registry:         &s.healthResync,
+		}),
 		server.WithHeartbeatInterval(heartbeatInterval(s.config.HeartbeatInterval)),
+		// sessionOwnershipMiddleware answers 404 for an absent or terminated session
+		// before the transport runs, so the transport's own cleanup of this pod's
+		// copy of that session never happens. The idle timeout reaps it instead. It
+		// releases only this pod's copy: the store record is untouched, so a client
+		// that returns after being reaped is rehydrated if the session is still
+		// valid. Only POSTs count as activity. SessionTTL is the same non-zero
+		// value the session storage was built with (see WithDefaults).
+		server.WithSessionIdleTimeout(s.config.SessionTTL),
 	}
 	// Install the pre-dispatch authorization gate only when authz is configured
 	// (allow-all otherwise, matching the core admission seam's guard). The gate
@@ -555,14 +729,20 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/api/backends/health", s.handleBackendHealth)
 
-	// Optional Prometheus metrics endpoint (unauthenticated)
-	if s.config.TelemetryProvider != nil {
-		if prometheusHandler := s.config.TelemetryProvider.PrometheusHandler(); prometheusHandler != nil {
-			mux.Handle("/metrics", prometheusHandler)
-			slog.Info("prometheus metrics endpoint enabled at /metrics")
-		} else {
-			slog.Warn("prometheus metrics endpoint is not enabled, but telemetry provider is configured")
-		}
+	// Prometheus metrics belong on the dedicated diagnostics listener (see
+	// pkg/diagnostics and startDiagnostics below), so that access can be restricted
+	// by port: NetworkPolicy matches on port and not on HTTP path, so a shared port
+	// makes "allow MCP traffic, deny metrics scraping" impossible to express.
+	//
+	// During the migration window they are also served here, so an existing scrape
+	// configuration keeps working while it is moved; see
+	// telemetry.DefaultMetricsOnTransportPort. Once that is off, answer with a 404
+	// rather than leaving /metrics to the "/" catch-all, which would hand a scrape
+	// to the MCP handler.
+	if h := s.transportPortMetricsHandler(); h != nil {
+		mux.Handle(diagnostics.MetricsPath, h)
+	} else {
+		mux.Handle(diagnostics.MetricsPath, diagnostics.NotServedHereHandler())
 	}
 
 	// RFC 9728 protected resource metadata.
@@ -582,15 +762,24 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 		slog.Debug("embedded authorization server routes registered")
 	}
 
-	// MCP endpoint - apply middleware chain (wrapping order, execution happens in reverse):
-	// Code wraps: auth → rate-limit → audit → MCP-parsing → telemetry
-	// Execution order: recovery → body-limit → header-val → auth →
-	//   rate-limit → audit → MCP-parsing → telemetry → handler
+	// MCP endpoint - middleware chain, in execution order (outermost first):
+	//   recovery → body-limit → write-timeout → header-validation →
+	//   forwarded-header capture (if PassthroughHeaders is set) →
+	//   audit (if configured) → auth (if configured) → MCP-parsing →
+	//   telemetry (if configured) → host-guard → call binding →
+	//   instructions (if configured) →
+	//   classification → session ownership (Legacy only) → handler
+	// Rate limiting is a core VMCP decorator rather than an HTTP middleware and
+	// runs during tool dispatch inside the handler.
 	//
 	// Upstream token refresh failures are detected inside AuthMiddleware itself:
-	// GetAllUpstreamCredentials returns a non-empty failed-provider slice when
+	// GetAllUpstreamCredentials returns a non-empty failed-provider map when
 	// any upstream refresh fails, and the middleware short-circuits with
-	// HTTP 401 + WWW-Authenticate before the request reaches any inner layer.
+	// HTTP 401 + WWW-Authenticate. Audit wraps auth, so those 401s (and every
+	// other rejection from the inner chain) still produce an audit event; the
+	// authenticated identity and parsed MCP data are read back through the
+	// holder carriers (auth.IdentityHolder, mcp.ParsedRequestHolder) that the
+	// inner auth/parser middlewares fill.
 	//
 	// The legacy HTTP authz, annotation-enrichment, and discovery layers have all been
 	// removed: every caller now routes through Serve, so authorization is enforced by the
@@ -600,15 +789,70 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 	// Authorization additionally runs a pre-dispatch CallGate INSIDE the streamable
 	// server (installed above only when Authz is configured): it re-runs the core
 	// admission decision for tools/call, resources/read, and prompts/get and rejects a
-	// denial as HTTP 403 + JSON-RPC 403 before dispatch. The gate sits before session
-	// validation (403-before-404) and inside the audit middleware, so a denied call is
-	// audited with outcome "denied". See call_gate.go.
+	// denial as HTTP 403 + JSON-RPC 403 before dispatch. The gate runs before the
+	// transport's session-existence validation but after the ownership middleware below,
+	// and inside the audit middleware, so a denied call is audited with outcome
+	// "denied". See call_gate.go.
+	//
+	// Session ownership is enforced in front of the streamable server, after
+	// authentication: a request carrying the Mcp-Session-Id of a session the caller
+	// does not own is answered 404 before the transport routes it (stream, DELETE,
+	// list, client response, cross-replica rehydration). It therefore also precedes
+	// the authorization gate above, so a foreign or unknown session ID gets 404
+	// before any 403.
+	// See session_ownership.go.
 
-	var mcpHandler http.Handler = streamableServer
+	var mcpHandler = s.sessionOwnershipMiddleware(s.scopeChallengeMiddleware(streamableServer))
+
+	// Classify Modern (2026-07-28) vs Legacy at the decode seam, reject
+	// malformed Modern requests before dispatch, and route well-formed Modern
+	// requests to the vMCP core (dispatchModern) instead of the SDK. Applied
+	// before telemetry (i.e. it runs closer to the handler) so a rejection or a
+	// dispatcher 403 is still recorded by the telemetry middleware instead of
+	// bypassing it entirely.
+	mcpHandler = s.classifyingHandler(mcpHandler)
+
+	// Set the instructions of initialize and server/discover results. Applied
+	// outside classification, so it reads the SDK's initialize and
+	// server/discover results and the Modern dispatcher's server/discover
+	// result alike, and inside the MCP-parsing middleware, whose parse names
+	// the request a response answers. vMCP serves Streamable HTTP only, so
+	// LegacySSE stays unset: of its GET streams, the middleware reads only
+	// one a GET with Last-Event-ID resumes, which may replay a result.
+	if s.config.Instructions != nil {
+		instructionsMiddleware, err := mcpparser.NewInstructionsMiddleware(
+			mcpparser.InstructionsMiddlewareParams{Instructions: *s.config.Instructions})
+		if err != nil {
+			return nil, fmt.Errorf("invalid instructions configuration: %w", err)
+		}
+		mcpHandler = instructionsMiddleware(mcpHandler)
+	}
+
+	// Enforce access tokens bound to one MCP call. It runs before
+	// classification, so Legacy and Modern requests both pass through it, and
+	// after auth and parsing, whose identity and parsed request it reads. It
+	// is installed whether or not authorization is configured, and runs before
+	// session ownership, the CallGate and Cedar: it can only refuse more. See
+	// call_binding.go.
+	mcpHandler = s.callBindingMiddleware(mcpHandler)
+
+	// DNS-rebinding protection for both MCP revisions. go-sdk's own localhost
+	// check only sees Legacy requests that reach StreamableHTTPHandler;
+	// classifyingHandler hands Modern requests to dispatchModern, and mcpcompat
+	// serves cross-replica Legacy sessions without that handler. Placed where
+	// go-sdk's check effectively sat (inside audit and telemetry) so a rejected
+	// request is still audited and recorded, for every path alike.
+	mcpHandler = loopbackHostGuard(mcpHandler)
 
 	if s.config.TelemetryProvider != nil {
 		mcpHandler = s.config.TelemetryProvider.Middleware(s.config.Name, "streamable-http")(mcpHandler)
 		slog.Info("telemetry middleware enabled for MCP endpoints")
+	}
+
+	// Count tool calls for anonymous usage metrics. It reads the parsed request,
+	// so it sits inside the parsing middleware applied below.
+	if s.config.UsageMetricsMiddleware != nil {
+		mcpHandler = s.config.UsageMetricsMiddleware(mcpHandler)
 	}
 
 	// Apply MCP parsing middleware to extract JSON-RPC method from request body.
@@ -620,7 +864,15 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 	// when auth middleware is nil.
 	mcpHandler = mcpparser.ParsingMiddleware(mcpHandler)
 
-	// Apply audit middleware if configured (runs after auth, before discovery)
+	// Apply authentication middleware if configured
+	if s.config.AuthMiddleware != nil {
+		mcpHandler = s.config.AuthMiddleware(mcpHandler)
+		slog.Info("authentication middleware enabled for MCP endpoints")
+	}
+
+	// Apply audit middleware if configured. It wraps authentication so auth
+	// failures (401) are audited too; the identity for successful requests is
+	// read back via the auth.IdentityHolder carrier.
 	if s.config.AuditConfig != nil {
 		if err := s.config.AuditConfig.Validate(); err != nil {
 			return nil, fmt.Errorf("invalid audit configuration: %w", err)
@@ -628,18 +880,26 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 		auditor, err := audit.NewAuditorWithTransport(
 			s.config.AuditConfig,
 			"streamable-http", // vMCP uses streamable HTTP transport
+			audit.WithSubjectEnricher(s.config.AuditSubjectEnricher),
+			audit.WithLogger(s.config.AuditLogger),
+			audit.WithActorResolver(s.config.AuditActorResolver),
+			audit.WithRefusalLimiter(s.config.AuditRefusalLimiter),
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create auditor: %w", err)
 		}
+		// Stop releases the auditor's log file handle. Without it, a stopped
+		// server would keep its audit log path open, and ReopenLogFile would
+		// keep reaching it. Once, so a retried Stop does not close it twice.
+		closeAuditor := sync.OnceValue(auditor.Close)
+		s.shutdownFuncs = append(s.shutdownFuncs, func(context.Context) error {
+			if err := closeAuditor(); err != nil {
+				return fmt.Errorf("failed to close request auditor: %w", err)
+			}
+			return nil
+		})
 		mcpHandler = auditor.Middleware(mcpHandler)
 		slog.Info("audit middleware enabled for MCP endpoints")
-	}
-
-	// Apply authentication middleware if configured (runs first in chain)
-	if s.config.AuthMiddleware != nil {
-		mcpHandler = s.config.AuthMiddleware(mcpHandler)
-		slog.Info("authentication middleware enabled for MCP endpoints")
 	}
 
 	mcpHandler = s.applyForwardedHeaderCapture(mcpHandler)
@@ -647,12 +907,11 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 	// Apply Accept header validation (rejects GET requests without Accept: text/event-stream)
 	mcpHandler = headerValidatingMiddleware(mcpHandler)
 
-	// Clear the write deadline for qualifying SSE connections (GET +
-	// Accept: text/event-stream + MCP endpoint path) so the server-level
-	// WriteTimeout does not kill long-lived SSE streams (see golang/go#16100).
-	// Non-qualifying requests are left untouched; http.Server.WriteTimeout
-	// (defaultWriteTimeout) remains in effect for them.
-	mcpHandler = transportmiddleware.WriteTimeout(s.config.EndpointPath)(mcpHandler)
+	// Suspend the server write deadline while MCP POST handlers perform bounded
+	// backend operations, then re-arm it when a non-streaming response starts.
+	// Qualifying SSE connections remain long-lived (see golang/go#16100). Other
+	// requests retain the server-level defaultWriteTimeout.
+	mcpHandler = transportmiddleware.WriteTimeout(s.config.EndpointPath, defaultWriteTimeout)(mcpHandler)
 
 	// Cap request body size before the MCP parser (and all inner middleware)
 	// buffers it via io.ReadAll, rejecting oversized bodies with 413. This is
@@ -671,11 +930,12 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 
 // applyForwardedHeaderCapture wraps next with the forwarded-header capture
 // middleware when passthrough headers are configured. It copies the allowlisted
-// incoming headers into the request context so the per-session backend client
-// forwards them to backends (see pkg/vmcp/headerforward). Identity-independent
-// plumbing: its position relative to auth is immaterial; it must only run before
-// session creation, which every inner handler satisfies. No-op when the allowlist
-// is empty.
+// incoming headers into the request context so the backend client forwards them
+// to backends (see pkg/vmcp/headerforward). Identity-independent plumbing: its
+// position relative to auth is immaterial, but it must wrap every MCP request,
+// not only the one that creates the session, so a request that omits a header
+// does not inherit the session creator's value. No-op when the allowlist is
+// empty.
 func (s *Server) applyForwardedHeaderCapture(next http.Handler) http.Handler {
 	if len(s.config.PassthroughHeaders) == 0 {
 		return next
@@ -704,9 +964,34 @@ func (s *Server) Start(ctx context.Context) error {
 		MaxHeaderBytes:    defaultMaxHeaderBytes,
 	}
 
+	// Start the diagnostics listener before the MCP listener, matching the
+	// runner's ordering (pkg/runner/runner.go), so a failure here has nothing to
+	// unwind: nothing has bound or started serving MCP traffic yet. Starting it
+	// after Serve, as an earlier version of this method did, left a window where
+	// an error here returned from Start with the MCP listener already accepting
+	// connections in its background goroutine and s.ready never closed --
+	// anything blocked on Ready() would hang forever.
+	//
+	// A failure here is fatal to Start, matching the runner's choice for the
+	// same tradeoff: metrics are opt-in, so failing loudly at startup beats
+	// silently shipping without the observability #6271 exists to provide. This
+	// is deliberately harder to hit than it looks -- diagnostics.Server.bind
+	// itself retries when the configured port is merely occupied, so what
+	// reaches here is either a genuinely invalid configuration or a machine with
+	// no ports left, not routine contention.
+	if err := s.startDiagnostics(); err != nil {
+		return err
+	}
+
 	// Create listener (allows port 0 to bind to random available port)
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
+		// Diagnostics already started above; without this, a failure here would
+		// leak its listener and background goroutine, since nothing else on this
+		// path calls Stop.
+		if stopErr := s.stopDiagnostics(ctx); stopErr != nil {
+			slog.Warn("failed to stop diagnostics server after listener creation failed", "error", stopErr)
+		}
 		return fmt.Errorf("failed to create listener: %w", err)
 	}
 
@@ -737,6 +1022,18 @@ func (s *Server) Start(ctx context.Context) error {
 
 	// The backend health monitor is owned by the core (built and started in core.New, stopped
 	// in core.Close), so the server no longer starts or stops it here.
+
+	// Evict sessions whose backends are dropped from a dynamic registry so their
+	// lingering per-session connections (e.g. SSE streams) are reclaimed promptly
+	// (#6546). Runs independently of status reporting; a no-op for static registries.
+	if _, isDynamic := s.backendRegistry.(vmcp.DynamicRegistry); isDynamic && s.vmcpSessionMgr != nil {
+		reconcileCtx, reconcileCancel := context.WithCancel(ctx)
+		go s.reconcileSessionsOnRegistryChange(reconcileCtx, s.pollInterval())
+		s.shutdownFuncs = append(s.shutdownFuncs, func(context.Context) error {
+			reconcileCancel()
+			return nil
+		})
+	}
 
 	// Start status reporter if configured
 	if s.statusReporter != nil {
@@ -776,15 +1073,20 @@ func (s *Server) Start(ctx context.Context) error {
 	case err := <-errCh:
 		// HTTP server error - log and tear down cleanly
 		slog.Error("hTTP server error", "error", err)
-		if stopErr := s.Stop(context.Background()); stopErr != nil {
-			// Combine errors if Stop() also fails
-			return fmt.Errorf("server error: %w; stop error: %v", err, stopErr)
-		}
-		return err
+		return errors.Join(err, s.Stop(context.Background()))
 	}
 }
 
 // Stop gracefully stops the Virtual MCP Server.
+// It allows up to 10 seconds (or ctx's earlier deadline) for the owned HTTP server
+// to drain, then releases resources. This bounds HTTP draining, not total cleanup.
+// If draining fails, Stop returns without force-closing active connections or
+// releasing request-used resources. Cleanup remains pending; callers may retry
+// Stop serially with a fresh context after an incomplete drain. Stop does not
+// support arbitrary repeated or concurrent calls.
+// Embedders using Handler must fully drain their hosting HTTP server before Stop.
+// Stop also closes the request auditor of every handler Handler built, so
+// requests a hosting server still serves afterwards are not audited.
 func (s *Server) Stop(ctx context.Context) error {
 	slog.Info("stopping Virtual MCP Server")
 
@@ -796,15 +1098,21 @@ func (s *Server) Stop(ctx context.Context) error {
 		shutdownCtx, cancel := context.WithTimeout(ctx, defaultShutdownTimeout)
 		defer cancel()
 
-		if err := s.httpServer.Shutdown(shutdownCtx); err != nil {
-			errs = append(errs, fmt.Errorf("failed to shutdown HTTP server: %w", err))
+		err := s.httpServer.Shutdown(shutdownCtx)
+
+		// Shutdown closes the listener even if draining active requests fails.
+		s.listenerMu.Lock()
+		s.listener = nil
+		s.listenerMu.Unlock()
+
+		if err != nil {
+			return fmt.Errorf("failed to shutdown HTTP server: %w", err)
 		}
 	}
 
-	// Clear listener reference (already closed by httpServer.Shutdown)
-	s.listenerMu.Lock()
-	s.listener = nil
-	s.listenerMu.Unlock()
+	if err := s.stopDiagnostics(ctx); err != nil {
+		errs = append(errs, err)
+	}
 
 	// The backend health monitor is stopped by core.Close (the core owns it); Serve registered
 	// a shutdown function that closes the core, run in the loop below.
@@ -948,12 +1256,6 @@ func (s *Server) handleReadiness(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// SessionManager returns the session manager instance.
-// This is useful for testing and monitoring.
-func (s *Server) SessionManager() *transportsession.Manager {
-	return s.sessionManager
-}
-
 // MCPServer returns the underlying mcpcompat *server.MCPServer instance
 // servicing this vMCP server's /mcp endpoint.
 //
@@ -1017,6 +1319,27 @@ func setSessionResourcesDirect(session server.ClientSession, resources []server.
 	return nil
 }
 
+// setSessionResourceTemplatesDirect sets resource templates directly on the session via
+// the SessionWithResourceTemplates interface, analogous to setSessionResourcesDirect for
+// resource templates. Keyed by URI template string.
+func setSessionResourceTemplatesDirect(session server.ClientSession, templates []server.ServerResourceTemplate) error {
+	sessionWithTemplates, ok := session.(server.SessionWithResourceTemplates)
+	if !ok {
+		return fmt.Errorf("session does not support per-session resource templates")
+	}
+
+	existing := sessionWithTemplates.GetSessionResourceTemplates()
+	templateMap := make(map[string]server.ServerResourceTemplate, len(existing)+len(templates))
+	for k, v := range existing {
+		templateMap[k] = v
+	}
+	for _, tmpl := range templates {
+		templateMap[tmpl.Template.URITemplate] = tmpl
+	}
+	sessionWithTemplates.SetSessionResourceTemplates(templateMap)
+	return nil
+}
+
 // setSessionPromptsDirect sets prompts directly on the session via the SessionWithPrompts
 // interface, analogous to setSessionResourcesDirect for prompts.
 func setSessionPromptsDirect(session server.ClientSession, prompts []server.ServerPrompt) error {
@@ -1062,7 +1385,9 @@ func setSessionToolsDirect(session server.ClientSession, tools []server.ServerTo
 }
 
 // lazyInjectSessionTools injects tools into the SDK ephemeral session for sessions
-// that were reconstructed from Redis on a different pod (cross-pod session sharing).
+// that were reconstructed from Redis on a different pod (cross-pod session sharing),
+// and for sessions whose tool store is empty, such as one whose backends were all
+// pending when it started.
 //
 // When a client connects to pod B with an existing session ID (established on pod A),
 // the SDK creates an ephemeral session with no tools because OnRegisterSession only fires
@@ -1070,8 +1395,9 @@ func setSessionToolsDirect(session server.ClientSession, tools []server.ServerTo
 // from OnBeforeListTools and OnBeforeCallTool hooks to lazily inject the tools before
 // the SDK handler reads from the per-session tool store.
 //
-// For sessions initialized on this pod (normal case), tools are already in the store
-// (set by setSessionToolsDirect during OnRegisterSession); this method is a no-op.
+// For sessions initialized on this pod with tools (normal case), tools are already in
+// the store (set by setSessionToolsDirect during OnRegisterSession); this method is a
+// no-op.
 func (s *Server) lazyInjectSessionTools(ctx context.Context) {
 	sess := server.ClientSessionFromContext(ctx)
 	if sess == nil {
@@ -1085,6 +1411,13 @@ func (s *Server) lazyInjectSessionTools(ctx context.Context) {
 		return // tools already registered (normal pod-local case)
 	}
 	sessionID := sess.SessionID()
+	// Listing the tools may reach the backends, so the session's DELETE
+	// cancels it like any other request (see openRequests).
+	ctx, end := s.openRequests.begin(ctx, sessionID)
+	defer end()
+	if ctx.Err() != nil {
+		return
+	}
 
 	// Re-derive the tool set the same way registration did, so cross-pod re-injection
 	// matches the advertised set: a fresh core.ListTools for the request identity (the core
@@ -1093,11 +1426,10 @@ func (s *Server) lazyInjectSessionTools(ctx context.Context) {
 	// the optimizer is enabled — via serveSessionTools, the same helper registration uses.
 	//
 	// Note: this lists under the CURRENT request identity, not the session's bound identity.
-	// For the realistic same-principal load-balanced case they are equal, so the advertised
-	// set is identical across pods. A cross-identity re-hydration would advertise the
-	// requester's own filtered set, but the call-time binding check (enforceSessionBinding,
-	// run before core.CallTool/ReadResource) is the backstop — it rejects a mismatched
-	// caller, so no other principal's capabilities can be invoked.
+	// They are the same principal (issuer and subject): sessionOwnershipMiddleware rejects any
+	// other principal before the transport rehydrates the session, so the advertised set is identical across
+	// pods. The call-time binding check (enforceSessionBinding, run before
+	// core.CallTool/ReadResource) remains a second layer for embedders without that middleware.
 	identity, _ := auth.IdentityFromContext(ctx)
 	adaptedTools, err := s.serveSessionTools(ctx, sessionID, identity)
 	if err != nil || len(adaptedTools) == 0 {
@@ -1146,6 +1478,7 @@ func (s *Server) handleSessionRegistrationImpl(ctx context.Context, session serv
 	// Defer cleanup: if any error occurs, terminate the session and log failures.
 	defer func() {
 		if retErr != nil {
+			s.healthResync.remove(sessionID)
 			if _, termErr := s.vmcpSessionMgr.Terminate(sessionID); termErr != nil {
 				slog.Warn("failed to clean up session after error",
 					"session_id", sessionID,
@@ -1155,23 +1488,57 @@ func (s *Server) handleSessionRegistrationImpl(ctx context.Context, session serv
 		}
 	}()
 
-	// NOTE: the initialize response (including the Mcp-Session-Id header) has
-	// already been sent to the client before this hook fires. Any error below
-	// terminates the session internally, but the client holds a session ID that
-	// will appear to have no tools (tool calls will return "not found" from the
-	// SDK). This is an architectural constraint of the two-phase pattern — there
-	// is no way to retract the session ID after it has been sent.
+	// NOTE: this hook runs synchronously inside the initialize dispatch (the
+	// mcpcompat shim's sessionDispatchMiddleware calls registerAndSync before the
+	// initialize result is returned), so the session record, including its owner,
+	// is complete before the client receives the Mcp-Session-Id header. The
+	// session-ownership middleware relies on this: it rejects a record that has
+	// no owner yet. Any error below terminates the session before the response is
+	// written; the client still receives the session ID, and its next request on
+	// it is answered 404 so it re-initializes.
 	//
-	// NOTE: there is a brief race window between the client receiving the session
-	// ID and this hook completing. A client that pipelines a tools/call immediately
-	// after initialize may receive a "tool not found" error before AddSessionTools
-	// completes. Conforming MCP clients call tools/list before tools/call, so this
-	// window is expected to be harmless in practice.
-	if _, retErr = s.vmcpSessionMgr.CreateSession(ctx, sessionID); retErr != nil {
+	// The list_changed sink is built here, before CreateSession, so it can be
+	// threaded through to every backend connector this session opens (#5748).
+	// Capture BOTH the caller identity AND the per-request forwarded headers from
+	// the registration context: the asynchronous resync re-enumerates backends
+	// through the same identity+header-keyed path a live request uses (cache key
+	// and outbound backend auth are derived from the context, not passed
+	// explicitly), so it must reconstruct a faithful context or it would
+	// enumerate unauthenticated. See buildListChangedSink.
+	identity, _ := auth.IdentityFromContext(ctx)
+	forwardedHeaders := headerforward.ForwardedHeadersFromContext(ctx)
+	sink, toolsResyncWorker := s.buildListChangedSink(sessionID, session, identity, forwardedHeaders)
+	if _, retErr = s.vmcpSessionMgr.CreateSession(ctx, sessionID, sink); retErr != nil {
 		slog.Error("failed to create session-scoped backends",
 			"session_id", sessionID,
 			"error", retErr)
 		return retErr
+	}
+
+	// Register the session's tools resync worker for backend-health-driven
+	// fan-out (#5786, serve_health_resync.go) as soon as the session exists:
+	// a health change firing during the capability injection below then
+	// triggers a (coalesced) re-derivation rather than being missed. That
+	// early registration means a fan-out can run the worker's SetSessionTools
+	// (replace) concurrently with injectCoreSessionCapabilities' merge below;
+	// both derive from the live health-filtered core view and the SDK tool
+	// store is internally locked, so the overlap is benign and self-heals on
+	// the next fan-out. The error-path defer above deregisters alongside
+	// Terminate.
+	//
+	// Optimizer-mode sessions are not registered: the health fan-out is a
+	// no-op there (#5786 PR1 is passthrough-only, see
+	// resyncSessionsOnBackendHealthChange), so registering would only retain
+	// the worker closure until termination. The optimizer-mode follow-up (PR2)
+	// removes this gate together with the fan-out's.
+	//
+	// Also gated on health monitoring being enabled: with no monitor there is
+	// no OnChange subscription (see Serve), so the registration could never be
+	// triggered. It would only retain its worker closure (SDK session, captured
+	// identity and forwarded headers), and with no fan-out the lazy liveness
+	// prune would never run for a session the cache sweep does not reclaim.
+	if s.optimizerFactory == nil && s.backendHealth() != nil {
+		s.healthResync.add(sessionID, toolsResyncWorker)
 	}
 
 	// The core is the single authoritative aggregation: source the advertised tool/resource
